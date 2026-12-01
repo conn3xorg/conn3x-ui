@@ -621,6 +621,11 @@ func (r *Runner) doDrift(ctx context.Context, id int64, p store.Project, env []s
 	var exit *conn3xexec.ExitError
 	if errors.As(err, &exit) && exit.Code == 2 {
 		outcome, err = store.OutcomeDrift, nil
+		// Unreadable, the exit code stands: drift is the safe reading.
+		if pl, serr := showPlan(ctx, c.Path, c.Dir, c.Env); serr == nil && onlyHandlersDrifted(pl) {
+			outcome = store.OutcomeClean
+			r.note(id, "No drift: the only change is handlers that ran in the last apply, which isn't drift.")
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("plan: %w", err)

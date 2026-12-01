@@ -427,6 +427,7 @@ func projectForm(r *http.Request) (store.Project, error) {
 		return p, errors.New("the most changes a schedule may apply is a whole number, 0 for no limit")
 	}
 	p.MaxChanges = n
+	p.ScheduleRunsHandlers = r.PostFormValue("schedule_runs_handlers") != ""
 	if p.SplayMinutes, err = strconv.Atoi(f("splay_minutes", "0")); err != nil || p.SplayMinutes < 0 || p.SplayMinutes > 1440 {
 		return p, errors.New("the splay is a whole number of minutes, from 0 to 1440")
 	}
@@ -509,14 +510,22 @@ func (s *Server) projectPageWith(w http.ResponseWriter, r *http.Request, p, form
 	s.render(w, r, "project", status, d, errMsg)
 }
 
+// handlers says, for the audit log, whether p's schedule may run handlers.
+func handlers(p store.Project) string {
+	if p.ScheduleRunsHandlers {
+		return "run unattended"
+	}
+	return "wait"
+}
+
 // auditSchedule records a change to a project's drift check schedule or
 // webhook. A webhook may hold a token, so only its host goes in.
 func (s *Server) auditSchedule(r *http.Request, p, old, saved store.Project) {
 	if old.Schedule != saved.Schedule {
 		s.audit(r.Context(), sess(r).user, p, "schedule change", fmt.Sprintf("%q to %q", old.Schedule, saved.Schedule))
 	}
-	if was := cmp.Or(old.ScheduleMode, store.ModeReport); was != saved.ScheduleMode || old.MaxChanges != saved.MaxChanges {
-		s.audit(r.Context(), sess(r).user, p, "schedule mode change", fmt.Sprintf("%s, at most %d changes, to %s, at most %d", was, old.MaxChanges, saved.ScheduleMode, saved.MaxChanges))
+	if was := cmp.Or(old.ScheduleMode, store.ModeReport); was != saved.ScheduleMode || old.MaxChanges != saved.MaxChanges || old.ScheduleRunsHandlers != saved.ScheduleRunsHandlers {
+		s.audit(r.Context(), sess(r).user, p, "schedule mode change", fmt.Sprintf("%s, at most %d changes, handlers %s, to %s, at most %d, handlers %s", was, old.MaxChanges, handlers(old), saved.ScheduleMode, saved.MaxChanges, handlers(saved)))
 	}
 	if old.WebhookURL != saved.WebhookURL {
 		detail := "removed"
@@ -544,10 +553,10 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	if err == nil && !sess(r).user.Admin && (form.GitURL != p.GitURL || form.Conn3xPath != p.Conn3xPath || form.Env != p.Env) {
 		err = errors.New("only a site admin can change the Git URL, the Conn3x binary or the environment variables")
 	}
-	// The mode and its limit let the schedule change hosts with nobody
-	// approving, so they're a site admin's call too.
-	if err == nil && !sess(r).user.Admin && (form.ScheduleMode != p.ScheduleMode || form.MaxChanges != p.MaxChanges) {
-		err = errors.New("only a site admin can change what a drift check does about drift, or how many changes it may apply")
+	// The mode, its limit and running handlers let the schedule change
+	// hosts with nobody approving, so they're a site admin's call too.
+	if err == nil && !sess(r).user.Admin && (form.ScheduleMode != p.ScheduleMode || form.MaxChanges != p.MaxChanges || form.ScheduleRunsHandlers != p.ScheduleRunsHandlers) {
+		err = errors.New("only a site admin can change what a drift check does about drift, how many changes it may apply, or whether it may run handlers")
 	}
 	if err == nil {
 		err = s.Store.UpdateProject(r.Context(), form)

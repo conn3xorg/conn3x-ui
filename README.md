@@ -192,7 +192,7 @@ Somebody fixed a host by hand at 2am, and the state doesn't know. A drift check 
 - an interval, such as `1h`, `6h` or `24h`, or
 - five cron fields in UTC, minute hour day month weekday, such as `0 3 * * 1-5` for 03:00 on weekdays. Each field takes `*`, numbers, ranges like `1-5`, lists like `1,15`, and steps like `*/15`.
 
-When a check is due, the UI queues it like any other run, so one run at a time per project still holds. A check clones the ref, runs `conn3x init -input=false`, then `conn3x plan -refresh-only -detailed-exitcode -input=false` with `-json`. Nothing is planned or applied. Exit 2 means a host no longer matches the state, and the run ends `drift`; exit 0 ends it `clean`. Both show in **Runs**, where the outcome filter takes `drift` and `clean`, and the host filter finds the hosts that drifted.
+When a check is due, the UI queues it like any other run, so one run at a time per project still holds. A check clones the ref, runs `conn3x init -input=false`, then `conn3x plan -refresh-only -detailed-exitcode -input=false` with `-json`. Nothing is planned or applied. Exit 2 means a host no longer matches the state, and the run ends `drift`; exit 0 ends it `clean`. One exit 2 isn't drift, and the check knows it: after an apply that ran a handler, the refresh sets that handler's `runs` back to `false`, and the plan reports it. A handler has nothing on a host to move, so when that's all the plan found, the run ends `clean`, and the handler never shows as drifted on the run page or in the fleet view. That's the same call `conn3x drift` makes from v0.48.1. Both show in **Runs**, where the outcome filter takes `drift` and `clean`, and the host filter finds the hosts that drifted.
 
 Set a **splay** to start each check up to that many minutes after it's due, a different delay each time, so fifty projects on `0 * * * *` don't all clone and plan at once.
 
@@ -208,17 +208,22 @@ A check can do more than report. **When a check finds drift**, in a project's se
 | --- | --- |
 | **Report it** (the default) | Nothing more. The check's run says what drifted. |
 | **Correct it** | The UI plans, and applies that plan only when every change in it is an in-place update of something the same plan saw drift. |
-| **Converge** | The UI plans, and applies any plan with no delete or replace in it, the way an agent that keeps hosts converged would. |
+| **Converge** | The UI plans, and applies any plan with no delete or replace in it, and no handler run, the way an agent that keeps hosts converged would. |
 
 Whichever you pick, the plan is the same plan-then-apply-that-plan a person runs, and it shows in **Runs** as started, and approved, by the schedule. Some plans always wait for a person, in either mode:
 
 - **A delete or a replace.** The schedule never removes anything.
 - **More changes than the limit.** Set **Most changes a schedule may apply** and a plan over it waits. Forty hosts drifting at once is more likely a mistake upstream than forty broken servers.
 - **When correcting, anything that isn't putting back drift.** A create, or an update to something that didn't drift, means the configuration changed, and that's for a person to approve.
+- **A handler that will run, or might.** Unless a site admin has said otherwise, below.
+
+That last one deserves a word. A handler restarts a service, reloads it or runs a command, and since Conn3x v0.48.0 the plan says so with the handler's `runs`: `true` when it will run, `(known after apply)` when only the apply can tell. Either one holds the plan. So a config file drifts at 3am, the schedule plans to put it back and restart nginx, and you get a webhook saying it's waiting. You'd rather approve a restart than read about one. A handler that only records something, such as an item leaving with `on_remove = "forget"`, has no `runs` change and holds nothing.
+
+Happy to have the restart go with the fix? A site admin can tick **A schedule may run handlers with nobody approving** in the project's settings. Then the handler hold goes away, and nothing else does: a delete still waits, the limit still counts the handler as a change, and correcting still won't touch something that didn't drift.
 
 A plan that waits is an ordinary plan: an approver can apply it from its run page. `confirm_after` steps work as they do by hand, so a scheduled firewall change that locks Conn3x out still undoes itself.
 
-Only a site admin can pick **Correct** or **Converge**, or change the limit. Either lets the schedule change hosts with nobody approving, so anyone who can push to the project's repository can then change its hosts without review.
+Only a site admin can pick **Correct** or **Converge**, change the limit, or let the schedule run handlers. Each lets the schedule change hosts with nobody approving, so anyone who can push to the project's repository can then change its hosts without review.
 
 Add a **drift webhook** to hear about it. When a check finds drift, or fails, the UI POSTs this, with a 10-second timeout:
 

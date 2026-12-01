@@ -224,6 +224,8 @@ var migrations = []string{
 	ALTER TABLE event_rules ADD COLUMN vars TEXT NOT NULL DEFAULT '';
 	ALTER TABLE runs ADD COLUMN event_limit TEXT NOT NULL DEFAULT '';
 	ALTER TABLE runs ADD COLUMN event_env TEXT NOT NULL DEFAULT '';`,
+	// 16: whether a scheduled apply may run handlers with nobody approving.
+	`ALTER TABLE projects ADD COLUMN schedule_runs_handlers INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Store is the database.
@@ -306,6 +308,10 @@ type Project struct {
 	// MaxChanges is the most changes a scheduled apply may make, 0 for no
 	// cap. A plan with more waits for a person.
 	MaxChanges int
+	// ScheduleRunsHandlers lets a scheduled apply restart, reload or run a
+	// handler with nobody approving. Off, a plan in which a handler will
+	// or may run waits for a person.
+	ScheduleRunsHandlers bool
 	// SplayMinutes delays each due drift check by a random time up to this
 	// many minutes, picked fresh each time, so projects on one schedule
 	// don't all start at once. 0 starts it as soon as it's due.
@@ -336,11 +342,11 @@ func (p Project) EnvList() []string {
 	return out
 }
 
-const projectCols = "id, name, git_url, git_ref, path, conn3x_path, env, schedule, webhook_url, self_apply, schedule_mode, max_changes, splay_minutes, notify_email, created_at, updated_at"
+const projectCols = "id, name, git_url, git_ref, path, conn3x_path, env, schedule, webhook_url, self_apply, schedule_mode, max_changes, schedule_runs_handlers, splay_minutes, notify_email, created_at, updated_at"
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
-	err := row.Scan(&p.ID, &p.Name, &p.GitURL, &p.GitRef, &p.Path, &p.Conn3xPath, &p.Env, &p.Schedule, &p.WebhookURL, &p.SelfApply, &p.ScheduleMode, &p.MaxChanges, &p.SplayMinutes, &p.NotifyEmail, &p.CreatedAt, &p.UpdatedAt)
+	err := row.Scan(&p.ID, &p.Name, &p.GitURL, &p.GitRef, &p.Path, &p.Conn3xPath, &p.Env, &p.Schedule, &p.WebhookURL, &p.SelfApply, &p.ScheduleMode, &p.MaxChanges, &p.ScheduleRunsHandlers, &p.SplayMinutes, &p.NotifyEmail, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -353,8 +359,8 @@ func (s *Store) CreateProject(ctx context.Context, p Project) (int64, error) {
 	if p.ScheduleMode == "" {
 		p.ScheduleMode = ModeReport
 	}
-	res, err := s.db.ExecContext(ctx, "INSERT INTO projects ("+projectCols+") VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.SplayMinutes, p.NotifyEmail, t, t)
+	res, err := s.db.ExecContext(ctx, "INSERT INTO projects ("+projectCols+") VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.ScheduleRunsHandlers, p.SplayMinutes, p.NotifyEmail, t, t)
 	if err != nil {
 		return 0, err
 	}
@@ -366,8 +372,8 @@ func (s *Store) UpdateProject(ctx context.Context, p Project) error {
 	if p.ScheduleMode == "" {
 		p.ScheduleMode = ModeReport
 	}
-	res, err := s.db.ExecContext(ctx, "UPDATE projects SET name=?, git_url=?, git_ref=?, path=?, conn3x_path=?, env=?, schedule=?, webhook_url=?, self_apply=?, schedule_mode=?, max_changes=?, splay_minutes=?, notify_email=?, updated_at=? WHERE id=?",
-		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.SplayMinutes, p.NotifyEmail, now(), p.ID)
+	res, err := s.db.ExecContext(ctx, "UPDATE projects SET name=?, git_url=?, git_ref=?, path=?, conn3x_path=?, env=?, schedule=?, webhook_url=?, self_apply=?, schedule_mode=?, max_changes=?, schedule_runs_handlers=?, splay_minutes=?, notify_email=?, updated_at=? WHERE id=?",
+		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.ScheduleRunsHandlers, p.SplayMinutes, p.NotifyEmail, now(), p.ID)
 	if err != nil {
 		return err
 	}
