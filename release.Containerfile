@@ -6,7 +6,7 @@
 # and CA certificates, which the distroless conn3x image doesn't have; its
 # conn3x binary is copied into Alpine instead. Projects can still pin
 # another conn3x by path.
-FROM ghcr.io/conn3xorg/conn3x:v0.50.0@sha256:ff58345215f3c157c91350bccb186507a30a5c58578eda9d069a699e854dc6cf AS conn3x
+FROM ghcr.io/conn3xorg/conn3x:v0.50.1@sha256:5f682a90a5a647c99ba7ebb941ed31cfa780473919c806c86da607955cf743a3 AS conn3x
 
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN apk add --no-cache ca-certificates git openssh-client \
