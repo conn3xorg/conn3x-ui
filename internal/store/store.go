@@ -226,6 +226,11 @@ var migrations = []string{
 	ALTER TABLE runs ADD COLUMN event_env TEXT NOT NULL DEFAULT '';`,
 	// 16: whether a scheduled apply may run handlers with nobody approving.
 	`ALTER TABLE projects ADD COLUMN schedule_runs_handlers INTEGER NOT NULL DEFAULT 0;`,
+	// 17: "which steps failed" across the fleet read every result when none
+	// had, since nothing indexed outcome; and a host's results, newest
+	// first, sorted them on every view (conn3xorg/conn3x#1769).
+	`CREATE INDEX step_results_outcome ON step_results(outcome, id);
+	CREATE INDEX step_results_host_id ON step_results(host, id);`,
 }
 
 // Store is the database.

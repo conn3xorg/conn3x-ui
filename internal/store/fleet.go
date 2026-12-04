@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -179,9 +180,22 @@ type ResultFilter struct {
 // StepResults lists the step results userID can see that match f, newest
 // first, at most limit.
 func (s *Store) StepResults(ctx context.Context, userID int64, f ResultFilter, limit int) ([]StepResult, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT run_id, project_id, (SELECT name FROM projects WHERE id = project_id), host, step, item, kind, action, outcome, elapsed, at FROM step_results WHERE "+visible+
-		" AND (?2 = '' OR host = ?2) AND (?3 = '' OR step LIKE ?3 || '.%') AND (?4 = '' OR outcome = ?4) AND (?5 = '' OR kind = ?5) AND (?6 = '' OR at >= ?6) ORDER BY id DESC LIMIT ?7",
-		userID, f.Host, f.Circuit, f.Outcome, f.Kind, f.Since, limit)
+	// Only the filters given go in the WHERE, so SQLite can use an index
+	// for them: a "(? = '' OR outcome = ?)" form hides the column from the
+	// planner, and a filter nothing matches read every result (#1769).
+	q := "SELECT run_id, project_id, (SELECT name FROM projects WHERE id = project_id), host, step, item, kind, action, outcome, elapsed, at FROM step_results WHERE " + visible
+	args := []any{userID}
+	for _, c := range []struct{ cond, val string }{
+		{"host = ?", f.Host}, {"step LIKE ? || '.%'", f.Circuit}, {"outcome = ?", f.Outcome}, {"kind = ?", f.Kind}, {"at >= ?", f.Since},
+	} {
+		if c.val != "" {
+			q += " AND " + strings.Replace(c.cond, "?", fmt.Sprintf("?%d", len(args)+1), 1)
+			args = append(args, c.val)
+		}
+	}
+	q += fmt.Sprintf(" ORDER BY id DESC LIMIT ?%d", len(args)+1)
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
