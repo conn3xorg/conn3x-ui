@@ -4,7 +4,9 @@
 package run
 
 import (
+	"bytes"
 	"fmt"
+	"os"
 	"testing"
 )
 
@@ -106,5 +108,24 @@ func TestHostOutcomes(t *testing.T) {
 	apply := Group([][]byte{hook("apply_complete", "web1", "a"), hook("apply_errored", "web1", "b"), hook("apply_complete", "web2", "a")}).HostOutcomes()
 	if len(apply) != 2 || apply["web1"] != "failed" || apply["web2"] != "ok" {
 		t.Errorf("apply %v", apply)
+	}
+}
+
+// A handler that ran in the last apply shows in a refresh-only plan's
+// stream as drift (conn3x#1596). It has nothing on a host to drift, so the
+// run page, the host's outcome and the fleet store leave it out. The
+// lines are from conn3x v0.48.1.
+func TestGroupSkipsHandlerDrift(t *testing.T) {
+	b, err := os.ReadFile("testdata/drift-handler-and-file.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := Group(bytes.Split(bytes.TrimSpace(b), []byte("\n")))
+	if len(res.Drift) != 1 || res.Drift[0].Addr != `conn3x_file.app__s2["box"]` {
+		t.Fatalf("drift %+v", res.Drift)
+	}
+	res = Group(bytes.Split(bytes.TrimSpace(b), []byte("\n"))[1:])
+	if len(res.Drift) != 0 || len(res.HostOutcomes()) != 0 || len(res.StepResults()) != 0 {
+		t.Errorf("a handler alone drifted: %+v", res)
 	}
 }

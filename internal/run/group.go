@@ -168,7 +168,9 @@ func Group(lines [][]byte) Result {
 		case "conn3x_ui":
 			res.Notes = append(res.Notes, ev.Message)
 		case "resource_drift":
-			if ev.Change != nil {
+			// A handler that ran in the last apply shows here, but has
+			// nothing on a host to drift (conn3x#1596).
+			if ev.Change != nil && !handlerTypes[ev.Change.Resource.ResourceType] {
 				res.Drift = append(res.Drift, action(ev.Change))
 			}
 		case "planned_change":

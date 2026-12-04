@@ -68,24 +68,35 @@ func TestRunSettingsNeedASiteAdmin(t *testing.T) {
 	}
 	// So is what a drift check does about drift, which lets the schedule
 	// change hosts with nobody approving, and its limit.
-	for field, value := range map[string]string{"schedule_mode": store.ModeConverge, "max_changes": "5"} {
+	for field, value := range map[string]string{"schedule_mode": store.ModeConverge, "max_changes": "5", "schedule_runs_handlers": "1"} {
 		resp, body := padmin.postBody(project, form(padmin, map[string]string{field: value}))
 		if resp.StatusCode != 400 || !strings.Contains(body, "only a site admin can change what a drift check does") {
 			t.Errorf("project admin changing %s: %d\n%s", field, resp.StatusCode, body)
 		}
 	}
-	if _, page := padmin.get(project); strings.Contains(page, `<select id="schedule_mode"`) || !strings.Contains(page, "Report it, and change nothing.") {
+	if p := saved(); p.ScheduleRunsHandlers {
+		t.Error("a project admin let the schedule run handlers")
+	}
+	if _, page := padmin.get(project); strings.Contains(page, `<select id="schedule_mode"`) || strings.Contains(page, `type="checkbox" name="schedule_runs_handlers"`) || !strings.Contains(page, "Report it, and change nothing.") {
 		t.Errorf("project admin's form offers the schedule mode:\n%s", page)
 	}
-	if resp := e.post(project, form(e.client, map[string]string{"schedule_mode": store.ModeCorrect, "max_changes": "5"})); resp.StatusCode != 303 {
+	if resp := e.post(project, form(e.client, map[string]string{"schedule_mode": store.ModeCorrect, "max_changes": "5", "schedule_runs_handlers": "1"})); resp.StatusCode != 303 {
 		t.Errorf("site admin setting the schedule mode: %d", resp.StatusCode)
 	}
-	if p := saved(); p.ScheduleMode != store.ModeCorrect || p.MaxChanges != 5 {
-		t.Errorf("schedule mode = %q, %d", p.ScheduleMode, p.MaxChanges)
+	if p := saved(); p.ScheduleMode != store.ModeCorrect || p.MaxChanges != 5 || !p.ScheduleRunsHandlers {
+		t.Errorf("schedule mode = %q, %d, handlers %v", p.ScheduleMode, p.MaxChanges, p.ScheduleRunsHandlers)
 	}
-	// The project admin's form carries the saved mode back unchanged.
-	if resp := padmin.post(project, form(padmin, map[string]string{"schedule_mode": store.ModeCorrect, "max_changes": "5", "schedule": "12h"})); resp.StatusCode != 303 {
+	// The project admin's form carries the saved mode back unchanged, and
+	// can't turn running handlers off either.
+	_, page = padmin.get(project)
+	if !strings.Contains(page, `<input type="hidden" name="schedule_runs_handlers" value="1">`) || !strings.Contains(page, "running handlers with nobody approving.") {
+		t.Errorf("project admin's form doesn't carry running handlers:\n%s", page)
+	}
+	if resp := padmin.post(project, form(padmin, map[string]string{"schedule_mode": store.ModeCorrect, "max_changes": "5", "schedule_runs_handlers": "1", "schedule": "12h"})); resp.StatusCode != 303 {
 		t.Errorf("project admin saving with the mode unchanged: %d", resp.StatusCode)
+	}
+	if resp, _ := padmin.postBody(project, form(padmin, map[string]string{"schedule_mode": store.ModeCorrect, "max_changes": "5"})); resp.StatusCode != 400 || !saved().ScheduleRunsHandlers {
+		t.Errorf("project admin turning running handlers off: %d", resp.StatusCode)
 	}
 	if resp, _ := e.postBody(project, form(e.client, map[string]string{"schedule_mode": "yolo"})); resp.StatusCode != 400 {
 		t.Errorf("an unknown mode: %d", resp.StatusCode)
