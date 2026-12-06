@@ -709,3 +709,61 @@ func TestMigrateKeepsTokensRead(t *testing.T) {
 		t.Error("a scope other than read or run was kept")
 	}
 }
+
+// Every rule made before migration 23 stays on the conn3x-ui signature.
+func TestMigrateKeepsEventRulesConn3xSigned(t *testing.T) {
+	path := openAt(t, 22, `INSERT INTO projects (id, name, git_url, git_ref, path, conn3x_path, env, created_at, updated_at) VALUES (1, 'old', 'u', 'main', '.', 'conn3x', '', 't', 't');
+	INSERT INTO event_rules (project_id, name, secret, payload, labels, created_at) VALUES (1, 'push', x'00', 'json', 'ref=refs/heads/main', 't')`)
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rules, err := s.EventRules(context.Background(), 1)
+	if err != nil || len(rules) != 1 || rules[0].Signature != SignatureConn3x {
+		t.Errorf("%+v %v", rules, err)
+	}
+	if _, err := s.db.Exec("UPDATE event_rules SET signature='none'"); err == nil {
+		t.Error("an unknown signature scheme was stored")
+	}
+}
+
+// A conn3x-ui rule forgets delivery IDs after a day, since its timestamp
+// window refuses anything older. A GitHub rule's request has no timestamp,
+// so it keeps them as long as the rule lasts.
+func TestSeeDeliveryKeepsGitHub(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	if err := s.SetKey(bytes.Repeat([]byte{7}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	pid, err := s.CreateProject(ctx, Project{Name: "p", GitURL: "u", GitRef: "main", Path: ".", Conn3xPath: "conn3x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh, _, err := s.CreateEventRule(ctx, EventRule{ProjectID: pid, Name: "gh", Payload: PayloadJSON, Signature: SignatureGitHub, Labels: "a=b", Mode: ModeReport, DebounceMinutes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3, _, err := s.CreateEventRule(ctx, EventRule{ProjectID: pid, Name: "c3", Payload: PayloadJSON, Labels: "a=b", Mode: ModeReport, DebounceMinutes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{gh.ID, c3.ID} {
+		if fresh, err := s.SeeDelivery(ctx, id, "old"); err != nil || !fresh {
+			t.Fatal(fresh, err)
+		}
+	}
+	if _, err := s.db.Exec("UPDATE event_deliveries SET received_at=?", time.Now().UTC().Add(-48*time.Hour).Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SeeDelivery(ctx, c3.ID, "new"); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, _ := s.SeeDelivery(ctx, gh.ID, "old"); fresh {
+		t.Error("a GitHub rule forgot a delivery ID after a day")
+	}
+	if fresh, _ := s.SeeDelivery(ctx, c3.ID, "old"); !fresh {
+		t.Error("a conn3x-ui rule kept a delivery ID past a day")
+	}
+}

@@ -76,7 +76,7 @@
     <tr><th>Name</th><th>Matches</th><th>Takes</th><th>Does</th><th>Debounce</th><th>Last run</th><th></th></tr>
     {{range .Data.EventRules}}
     <tr><td class="act">{{.Name}}</td>
-      <td>{{if eq .Payload "json"}}JSON: {{end}}{{if or .Alertname .Labels}}{{with .Alertname}}alertname={{.}} {{end}}{{range .LabelPairs}}{{index . 0}}={{index . 1}} {{end}}{{else}}any signed request{{end}}</td>
+      <td>{{if eq .Payload "json"}}JSON{{if eq .Signature "github"}}, GitHub-signed{{end}}: {{end}}{{if or .Alertname .Labels}}{{with .Alertname}}alertname={{.}} {{end}}{{range .LabelPairs}}{{index . 0}}={{index . 1}} {{end}}{{else}}any signed request{{end}}</td>
       <td>{{with .LimitLabel}}hosts from {{.}} {{end}}{{range .VarPairs}}{{index . 0}} from {{index . 1}} {{end}}{{if not (or .LimitLabel .Vars)}}nothing{{end}}</td>
       <td>{{.Mode}}</td><td>{{.DebounceMinutes}} min</td><td>{{or .LastStartedAt "never"}}</td>
       <td>{{if $.Data.SiteAdmin}}<form method="post" action="/projects/{{$.Data.Project.ID}}/events/{{.ID}}/delete" onsubmit="return confirm('Delete the event rule {{.Name}}?')">
@@ -92,6 +92,9 @@
     <label for="rule_payload">Reads</label>
     <select id="rule_payload" name="payload"><option value="alertmanager">Alertmanager alerts</option><option value="json">any JSON webhook</option></select>
     <small>A JSON rule takes signed requests only, never a bearer token. Its labels, host and variables name dotted paths into the body instead, such as <code>repository.full_name</code>. Only strings, numbers and bools compare; a key with a dot in it or a list element can't be named.</small>
+    <label for="rule_signature">Signed with</label>
+    <select id="rule_signature" name="signature"><option value="conn3x">the conn3x-ui signature</option><option value="github">GitHub's webhook signature</option></select>
+    <small>GitHub's is for a JSON rule that a GitHub repository webhook calls straight: <code>X-Hub-Signature-256</code> over the body, with the rule's secret as the webhook's secret. A rule takes its own signature and no other.</small>
     <label for="rule_alertname">Alertname</label>
     <input id="rule_alertname" name="alertname" placeholder="DiskFull">
     <label for="rule_labels">Labels</label>

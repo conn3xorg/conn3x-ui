@@ -545,3 +545,208 @@ func TestEventRuleFormJSON(t *testing.T) {
 		t.Error("the rules table doesn't show the JSON rule's paths")
 	}
 }
+
+// githubSigned signs body as a GitHub repository webhook does: HMAC-SHA256
+// of the body alone, keyed with the secret as typed into GitHub, which is
+// the hex the UI shows.
+func githubSigned(secret []byte, body, delivery string) map[string]string {
+	mac := hmac.New(sha256.New, []byte(hex.EncodeToString(secret)))
+	mac.Write([]byte(body))
+	return map[string]string{"X-GitHub-Delivery": delivery, "X-GitHub-Event": "push", "X-Hub-Signature-256": "sha256=" + hex.EncodeToString(mac.Sum(nil))}
+}
+
+// githubAuthorized takes GitHub's own example from "Validating webhook
+// deliveries", and nothing that differs from it in any part.
+func TestGitHubAuthorized(t *testing.T) {
+	key := []byte("It's a Secret to Everybody")
+	body := []byte("Hello, World!")
+	good := "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+	h := func(sig, delivery string) http.Header {
+		out := http.Header{}
+		if sig != "" {
+			out.Set("X-Hub-Signature-256", sig)
+		}
+		if delivery != "" {
+			out.Set("X-GitHub-Delivery", delivery)
+		}
+		return out
+	}
+	if !githubAuthorized(h(good, "72d3162e-cc78-11e3-81ab-4c9367dc0958"), body, key) {
+		t.Fatal("GitHub's own example was refused")
+	}
+	for name, c := range map[string]struct {
+		h    http.Header
+		body string
+	}{
+		"wrong signature":  {h("sha256=657107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17", "d1"), "Hello, World!"},
+		"no signature":     {h("", "d1"), "Hello, World!"},
+		"no sha256= ":      {h(strings.TrimPrefix(good, "sha256="), "d1"), "Hello, World!"},
+		"sha1=":            {h("sha1="+strings.TrimPrefix(good, "sha256="), "d1"), "Hello, World!"},
+		"bad hex":          {h("sha256=zz7107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17", "d1"), "Hello, World!"},
+		"short":            {h(good[:len(good)-2], "d1"), "Hello, World!"},
+		"empty":            {h("sha256=", "d1"), "Hello, World!"},
+		"body changed":     {h(good, "d1"), "Hello, World?"},
+		"no delivery ID":   {h(good, ""), "Hello, World!"},
+		"bad delivery ID":  {h(good, "d.1"), "Hello, World!"},
+		"long delivery ID": {h(good, strings.Repeat("a", 129)), "Hello, World!"},
+	} {
+		if githubAuthorized(c.h, []byte(c.body), key) {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// A rule set to GitHub's signature takes a repository webhook straight:
+// the body signed with X-Hub-Signature-256 and X-GitHub-Delivery. It
+// refuses a wrong, missing or malformed signature, a body changed after
+// signing, a delivery ID it has seen and a body it has seen under a new
+// ID, and never falls back to the conn3x-ui scheme or a bearer token. A
+// rule on the conn3x-ui scheme refuses GitHub's signature.
+func TestEventGitHub(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if err := e.st.SetKey(bytes.Repeat([]byte{7}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	exe, _ := os.Executable()
+	repo, _ := gitServer(t, map[string]string{"main.tf": "# circuits\n"})
+	pid, err := e.st.CreateProject(ctx, store.Project{Name: "web", GitURL: repo, GitRef: "main", Path: ".", Conn3xPath: exe, Env: "CONN3X_FAKE=drift"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	gh, secret, err := e.st.CreateEventRule(ctx, store.EventRule{ProjectID: pid, Name: "gh", Payload: store.PayloadJSON, Signature: store.SignatureGitHub, Labels: "repository.full_name=acme/infra", Mode: store.ModeReport, DebounceMinutes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gh.Signature != store.SignatureGitHub {
+		t.Fatalf("rule %+v", gh)
+	}
+	main, dev := pushEvent("refs/heads/main", false), pushEvent("refs/heads/dev", false)
+	tamper := func(h map[string]string, k, v string) map[string]string { h[k] = v; return h }
+	for name, c := range map[string]struct {
+		body string
+		h    map[string]string
+	}{
+		"wrong secret": {main, githubSigned([]byte("nope"), main, "g1")},
+		"no signature": {main, map[string]string{"X-GitHub-Delivery": "g1"}},
+		"no delivery ID": {main, func() map[string]string {
+			h := githubSigned(secret, main, "g1")
+			delete(h, "X-GitHub-Delivery")
+			return h
+		}()},
+		"no sha256= prefix": {main, tamper(githubSigned(secret, main, "g1"), "X-Hub-Signature-256", strings.TrimPrefix(githubSigned(secret, main, "g1")["X-Hub-Signature-256"], "sha256="))},
+		"bad hex":           {main, tamper(githubSigned(secret, main, "g1"), "X-Hub-Signature-256", "sha256=xyz")},
+		"body changed":      {dev, githubSigned(secret, main, "g1")},
+		"conn3x-ui scheme":  {main, signed(secret, main, "g1", now)},
+		"bearer token":      {main, map[string]string{"Authorization": "Bearer " + hex.EncodeToString(secret)}},
+		"raw secret as key": {main, func() map[string]string {
+			mac := hmac.New(sha256.New, secret)
+			mac.Write([]byte(main))
+			return map[string]string{"X-GitHub-Delivery": "g1", "X-Hub-Signature-256": "sha256=" + hex.EncodeToString(mac.Sum(nil))}
+		}()},
+		"both, conn3x right": {main, func() map[string]string {
+			h := signed(secret, main, "g1", now)
+			h["X-GitHub-Delivery"] = "g1"
+			h["X-Hub-Signature-256"] = "sha256=00"
+			return h
+		}()},
+	} {
+		if code, out := hookPost(t, e.base, gh.ID, c.body, c.h); code != http.StatusUnauthorized {
+			t.Errorf("%s: %d %v, want 401", name, code, out)
+		}
+	}
+	if code, out := hookPost(t, e.base, gh.ID, main, githubSigned(secret, main, "g1")); code != http.StatusAccepted || out["result"] != "started" {
+		t.Fatalf("GitHub-signed push: %d %v, want started", code, out)
+	}
+	e.runner.Wait()
+	if code, out := hookPost(t, e.base, gh.ID, dev, githubSigned(secret, dev, "g1")); code != http.StatusConflict {
+		t.Errorf("reused X-GitHub-Delivery: %d %v, want 409", code, out)
+	}
+	// The delivery ID isn't signed, so a captured delivery sent again
+	// under a new ID is caught by its body.
+	if code, out := hookPost(t, e.base, gh.ID, main, githubSigned(secret, main, "g2")); code != http.StatusConflict {
+		t.Errorf("same body, new delivery ID: %d %v, want 409", code, out)
+	}
+	if code, out := hookPost(t, e.base, gh.ID, dev, githubSigned(secret, dev, "g3")); code != http.StatusAccepted || out["result"] != "no match" && out["result"] != "folded" {
+		t.Errorf("a new body and ID: %d %v", code, out)
+	}
+
+	// A rule on the conn3x-ui scheme, the default, refuses GitHub's
+	// signature, JSON or Alertmanager.
+	plain, plainSecret, err := e.st.CreateEventRule(ctx, store.EventRule{ProjectID: pid, Name: "plain", Payload: store.PayloadJSON, Labels: "repository.full_name=acme/infra", Mode: store.ModeReport, DebounceMinutes: 1})
+	if err != nil || plain.Signature != store.SignatureConn3x {
+		t.Fatalf("rule %+v, %v", plain, err)
+	}
+	if code, out := hookPost(t, e.base, plain.ID, main, githubSigned(plainSecret, main, "c1")); code != http.StatusUnauthorized {
+		t.Errorf("GitHub-signed to a conn3x-ui rule: %d %v, want 401", code, out)
+	}
+	am, amSecret, err := e.st.CreateEventRule(ctx, store.EventRule{ProjectID: pid, Name: "am", Mode: store.ModeReport, DebounceMinutes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, out := hookPost(t, e.base, am.ID, "{}", githubSigned(amSecret, "{}", "a1")); code != http.StatusUnauthorized {
+		t.Errorf("GitHub-signed to an Alertmanager rule: %d %v, want 401", code, out)
+	}
+	if code, out := hookPost(t, e.base, plain.ID, main, signed(plainSecret, main, "c2", now)); code != http.StatusAccepted || out["result"] != "started" && out["result"] != "folded" {
+		t.Errorf("conn3x-ui-signed to a conn3x-ui rule: %d %v", code, out)
+	}
+	e.runner.Wait()
+}
+
+// The form sets a JSON rule to GitHub's signature, refuses it on an
+// Alertmanager rule and an unknown scheme, and a project admin who isn't a
+// site admin can't make a rule with either scheme.
+func TestEventRuleFormGitHub(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if err := e.st.SetKey(bytes.Repeat([]byte{7}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	e.login(t)
+	exe, _ := os.Executable()
+	path := e.createProject(t, "web", "https://example.com/r.git", ".", exe, "")
+	pid, _ := strconv.ParseInt(strings.TrimPrefix(path, "/projects/"), 10, 64)
+	csrf := e.csrf(path)
+	rule := func(csrf, name, payload, sig string) url.Values {
+		return url.Values{"csrf": {csrf}, "name": {name}, "payload": {payload}, "signature": {sig}, "labels": {"ref=refs/heads/main"}, "mode": {"report"}, "debounce": {"5"}}
+	}
+	if resp := e.post(path+"/events", rule(csrf, "gh", "json", "github")); resp.StatusCode != http.StatusOK {
+		t.Fatalf("create: %d", resp.StatusCode)
+	}
+	if resp := e.post(path+"/events", rule(csrf, "plain", "json", "")); resp.StatusCode != http.StatusOK {
+		t.Fatalf("create with no scheme: %d", resp.StatusCode)
+	}
+	for _, bad := range []url.Values{
+		{"csrf": {csrf}, "name": {"x"}, "signature": {"github"}, "mode": {"report"}, "debounce": {"5"}},
+		rule(csrf, "y", "json", "gitlab"),
+		rule(csrf, "z", "json", "none"),
+	} {
+		if resp := e.post(path+"/events", bad); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%v: %d, want 400", bad, resp.StatusCode)
+		}
+	}
+	rules, err := e.st.EventRules(ctx, pid)
+	if err != nil || len(rules) != 2 || rules[0].Name != "gh" || rules[0].Signature != store.SignatureGitHub || rules[1].Signature != store.SignatureConn3x {
+		t.Fatalf("rules %+v, %v", rules, err)
+	}
+	if _, page := e.get(path); !strings.Contains(page, "GitHub-signed") {
+		t.Error("the rules table doesn't say the rule takes GitHub's signature")
+	}
+
+	uid, _ := e.st.CreateUser(ctx, "pat", "pw2")
+	if err := e.st.SetRole(ctx, pid, uid, store.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	pat := newClient(t, e.base)
+	pat.loginAs(t, "pat", "pw2")
+	patCSRF := pat.csrf(path)
+	for _, sig := range []string{"github", "conn3x"} {
+		if resp := pat.post(path+"/events", rule(patCSRF, "pat-"+sig, "json", sig)); resp.StatusCode != http.StatusForbidden {
+			t.Errorf("project admin, %s: %d, want 403", sig, resp.StatusCode)
+		}
+	}
+	if rules, _ := e.st.EventRules(ctx, pid); len(rules) != 2 {
+		t.Errorf("a project admin made a rule: %+v", rules)
+	}
+}

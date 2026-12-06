@@ -50,6 +50,7 @@ func ruleForm(r *http.Request, projectID int64) (store.EventRule, error) {
 		Labels:    strings.TrimSpace(strings.ReplaceAll(r.PostFormValue("labels"), "\r\n", "\n")),
 		Mode:      r.PostFormValue("mode"),
 		Payload:   r.PostFormValue("payload"),
+		Signature: r.PostFormValue("signature"),
 	}
 	if !ruleName.MatchString(e.Name) {
 		return e, errors.New("an event rule's name is 1 to 64 letters, digits, - and _")
@@ -69,6 +70,17 @@ func ruleForm(r *http.Request, projectID int64) (store.EventRule, error) {
 		}
 	default:
 		return e, errors.New("pick the payload the rule reads")
+	}
+	switch e.Signature {
+	case "", store.SignatureConn3x:
+		e.Signature = store.SignatureConn3x
+	case store.SignatureGitHub:
+		// Alertmanager can't sign GitHub's way, and a rule takes one scheme.
+		if e.Payload != store.PayloadJSON {
+			return e, errors.New("only a JSON rule takes GitHub's signature")
+		}
+	default:
+		return e, errors.New("pick the signature the rule takes")
 	}
 	if len(e.Alertname) > 200 {
 		return e, errors.New("the alertname is longer than 200 characters")
@@ -131,7 +143,7 @@ func (s *Server) createEventRule(w http.ResponseWriter, r *http.Request) {
 		s.projectPage(w, r, p, p, role, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.audit(r.Context(), sess(r).user, p, "event rule create", fmt.Sprintf("%s, %s, mode %s, debounce %d minutes", e.Name, e.Payload, e.Mode, e.DebounceMinutes))
+	s.audit(r.Context(), sess(r).user, p, "event rule create", fmt.Sprintf("%s, %s, %s-signed, mode %s, debounce %d minutes", e.Name, e.Payload, e.Signature, e.Mode, e.DebounceMinutes))
 	s.projectPageWith(w, r, p, p, role, http.StatusOK, "", map[string]any{"NewRule": map[string]any{
 		"Rule": e, "Secret": hex.EncodeToString(secret), "Path": fmt.Sprintf("/hooks/%d", e.ID),
 	}})
@@ -182,6 +194,24 @@ func hookAuthorized(r *http.Request, body, secret []byte, now time.Time) (signed
 	mac.Write([]byte(ts + "." + r.Header.Get("X-Conn3x-Delivery") + "."))
 	mac.Write(body)
 	return true, hmac.Equal([]byte(sig), []byte(hex.EncodeToString(mac.Sum(nil))))
+}
+
+// githubAuthorized says whether a request carries GitHub's signature with
+// key: X-Hub-Signature-256, "sha256=" and the hex HMAC-SHA256 of the body
+// alone, and an X-GitHub-Delivery ID for the replay check. Neither the ID
+// nor a time is signed, so the caller refuses a body it has seen too.
+func githubAuthorized(h http.Header, body, key []byte) bool {
+	sig, found := strings.CutPrefix(h.Get("X-Hub-Signature-256"), "sha256=")
+	if !found || !deliveryID.MatchString(h.Get("X-GitHub-Delivery")) {
+		return false
+	}
+	got, err := hex.DecodeString(sig)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
 }
 
 // alertmanager is the part of Alertmanager's webhook payload a rule reads.
@@ -357,9 +387,28 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 		s.Log.Printf("hook %d: %v", ruleID, err)
 	}
 	signed, ok := false, false
+	// deliveries are what the replay check records: the delivery ID and,
+	// for GitHub, whose ID isn't signed, the body's hash.
+	var deliveries []string
 	if err == nil {
 		counted = rule.ID
-		signed, ok = hookAuthorized(r, body, secret, time.Now())
+		// The rule's scheme alone decides; a request that fails it is
+		// never tried against the other.
+		if rule.Signature == store.SignatureGitHub {
+			// GitHub keys the HMAC with the secret as typed in, the hex
+			// the UI showed.
+			key := []byte(hex.EncodeToString(secret))
+			signed, ok = true, githubAuthorized(r.Header, body, key)
+			clear(key)
+			sum := sha256.Sum256(body)
+			// ":" can't be in a delivery ID, so the two never collide.
+			deliveries = []string{r.Header.Get("X-GitHub-Delivery"), "sha256:" + hex.EncodeToString(sum[:])}
+		} else {
+			signed, ok = hookAuthorized(r, body, secret, time.Now())
+			if signed {
+				deliveries = []string{r.Header.Get("X-Conn3x-Delivery")}
+			}
+		}
 		clear(secret)
 	}
 	// An unknown rule and a wrong secret look the same from outside.
@@ -373,15 +422,15 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 		hookReply(w, http.StatusUnauthorized, map[string]any{"error": "a JSON rule takes signed requests only, not a bearer token"})
 		return
 	}
-	if signed {
-		fresh, err := s.Store.SeeDelivery(r.Context(), rule.ID, r.Header.Get("X-Conn3x-Delivery"))
+	for _, d := range deliveries {
+		fresh, err := s.Store.SeeDelivery(r.Context(), rule.ID, d)
 		if err != nil {
 			result = "error"
 			s.fail(w, err)
 			return
 		}
 		if !fresh {
-			hookReply(w, http.StatusConflict, map[string]any{"error": "this delivery ID has been seen already"})
+			hookReply(w, http.StatusConflict, map[string]any{"error": "this delivery ID, or this body, has been seen already"})
 			return
 		}
 	}

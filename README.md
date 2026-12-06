@@ -320,7 +320,7 @@ Only strings, numbers and bools compare. A number compares as it's written in th
 
 A JSON rule takes signed requests only. A bearer token proves the sender knows the secret but says nothing about the body, and a JSON body picks hosts and values, so a bearer token to a JSON rule gets 401.
 
-GitHub signs its own way, so put something that signs as above between the two, such as a workflow step or a small relay. A push to `main` of `acme/infra`, from a GitHub Actions workflow with the secret in `CONN3X_HOOK_SECRET`:
+A repository webhook can call a JSON rule straight, as [below](#a-github-webhook-straight-to-a-rule). Or a GitHub Actions step can sign the conn3x-ui way and send the event itself, as here for a push to `main` of `acme/infra`, with the secret in `CONN3X_HOOK_SECRET`:
 
 ```yaml
 on:
@@ -349,7 +349,22 @@ repository.full_name=acme/infra
 
 A push to another branch gets `"no match"`. For a ticket that names a host, such as `{"action":"rebuild","client_payload":{"host":"web3","version":"1.4.2"}}`, match `action=rebuild`, take the host from `client_payload.host` and set `app_version=client_payload.version`.
 
-Not yet: keeping parts of an event out of the run page, list elements in paths, and GitHub's own `X-Hub-Signature-256` header.
+#### A GitHub webhook straight to a rule
+
+Set a JSON rule's **signed with** to **GitHub's webhook signature** and you can skip the workflow: GitHub calls the rule itself. In the repository, under **Settings**, **Webhooks**, **Add webhook**:
+
+- **Payload URL**: the rule's URL, such as `https://conn3x.example.com/hooks/4`.
+- **Content type**: `application/json`. The rule reads JSON, and the form-encoded kind isn't.
+- **Secret**: the secret the UI showed when you saved the rule, exactly as shown.
+- **Which events**: just the ones the rule is for, such as **Just the push event**.
+
+The rule checks `X-Hub-Signature-256`, the HMAC-SHA256 of the exact body bytes keyed with that secret, in constant time. A missing, malformed or wrong signature gets 401, and so does a request signed the conn3x-ui way or with a bearer token: a rule takes its own signature and no other, and a rule on the conn3x-ui signature, the default, refuses GitHub's. Only a JSON rule takes GitHub's signature, and only a site admin sets it, when adding the rule.
+
+GitHub's signature covers the body and nothing else: no time, and not `X-GitHub-Delivery`. So replay protection rests on what the rule has already seen. It refuses a delivery ID it has had before with 409, and a body it has had before, under any ID, since a captured delivery could be sent again with a new one. A GitHub rule keeps both for as long as it exists, not the day a conn3x-ui rule keeps, because there's no timestamp to make old requests expire. Deleting the rule forgets them. That also means **Redeliver** in GitHub gets 409 for a delivery the rule already took, and two events with byte-for-byte the same body start one run. A ping has no `ref`, so with `ref=refs/heads/main` among the rule's matches it gets `"no match"`.
+
+GitLab's `X-Gitlab-Token` is the secret itself, not a signature over the body, so it can't call a rule straight; sign from a pipeline job the conn3x-ui way instead.
+
+Not yet: keeping parts of an event out of the run page, and list elements in paths.
 
 ## The fleet store
 

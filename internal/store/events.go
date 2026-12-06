@@ -21,6 +21,10 @@ type EventRule struct {
 	// PayloadJSON. A JSON rule reads Labels as PATH=VALUE lines, LimitLabel
 	// as a path and Vars as VAR=PATH lines, each path dotted into the body.
 	Payload string
+	// Signature is how a request proves it has the rule's secret:
+	// SignatureConn3x or, for a JSON rule, SignatureGitHub. A rule takes
+	// its own scheme and no other.
+	Signature string
 	// Alertname and Labels are what an Alertmanager alert must have for the
 	// rule to start a run: an alertname, and LABEL=VALUE lines. Both empty
 	// matches any signed request.
@@ -48,6 +52,14 @@ const (
 	PayloadJSON         = "json"
 )
 
+// The signatures an event rule takes: conn3x-ui's, over the timestamp,
+// the delivery ID and the body, with a bearer token for Alertmanager, or
+// GitHub's X-Hub-Signature-256 over the body alone.
+const (
+	SignatureConn3x = "conn3x"
+	SignatureGitHub = "github"
+)
+
 // LabelPairs is Labels as name and value pairs, blank lines dropped.
 func (e EventRule) LabelPairs() [][2]string { return pairs(e.Labels) }
 
@@ -65,11 +77,11 @@ func pairs(lines string) [][2]string {
 	return out
 }
 
-const ruleCols = "id, project_id, name, payload, alertname, labels, limit_label, vars, mode, debounce_minutes, last_started_at, created_at"
+const ruleCols = "id, project_id, name, payload, signature, alertname, labels, limit_label, vars, mode, debounce_minutes, last_started_at, created_at"
 
 func scanRule(row interface{ Scan(...any) error }) (EventRule, error) {
 	var e EventRule
-	err := row.Scan(&e.ID, &e.ProjectID, &e.Name, &e.Payload, &e.Alertname, &e.Labels, &e.LimitLabel, &e.Vars, &e.Mode, &e.DebounceMinutes, &e.LastStartedAt, &e.CreatedAt)
+	err := row.Scan(&e.ID, &e.ProjectID, &e.Name, &e.Payload, &e.Signature, &e.Alertname, &e.Labels, &e.LimitLabel, &e.Vars, &e.Mode, &e.DebounceMinutes, &e.LastStartedAt, &e.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -98,8 +110,11 @@ func (s *Store) CreateEventRule(ctx context.Context, e EventRule) (EventRule, []
 	if e.Payload == "" {
 		e.Payload = PayloadAlertmanager
 	}
-	res, err := s.db.ExecContext(ctx, "INSERT INTO event_rules (project_id, name, secret, payload, alertname, labels, limit_label, vars, mode, debounce_minutes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		e.ProjectID, e.Name, sealed, e.Payload, e.Alertname, e.Labels, e.LimitLabel, e.Vars, e.Mode, e.DebounceMinutes, e.CreatedAt)
+	if e.Signature == "" {
+		e.Signature = SignatureConn3x
+	}
+	res, err := s.db.ExecContext(ctx, "INSERT INTO event_rules (project_id, name, secret, payload, signature, alertname, labels, limit_label, vars, mode, debounce_minutes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		e.ProjectID, e.Name, sealed, e.Payload, e.Signature, e.Alertname, e.Labels, e.LimitLabel, e.Vars, e.Mode, e.DebounceMinutes, e.CreatedAt)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return e, nil, fmt.Errorf("this project already has an event rule called %s", e.Name)
@@ -163,10 +178,12 @@ func (s *Store) DeleteEventRule(ctx context.Context, projectID, id int64) (strin
 }
 
 // SeeDelivery records a delivery ID for a rule, and says false if the rule
-// has seen it before. IDs older than a day are forgotten, which is safe
-// since a signed request older than the timestamp window is refused anyway.
+// has seen it before. A conn3x-ui rule's IDs older than a day are
+// forgotten, which is safe since a signed request older than the timestamp
+// window is refused anyway. A GitHub request has no timestamp, so a GitHub
+// rule keeps its IDs until the rule is deleted.
 func (s *Store) SeeDelivery(ctx context.Context, ruleID int64, delivery string) (bool, error) {
-	if _, err := s.db.ExecContext(ctx, "DELETE FROM event_deliveries WHERE received_at < ?", time.Now().UTC().Add(-24*time.Hour).Format(time.RFC3339)); err != nil {
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM event_deliveries WHERE received_at < ? AND rule_id IN (SELECT id FROM event_rules WHERE signature = ?)", time.Now().UTC().Add(-24*time.Hour).Format(time.RFC3339), SignatureConn3x); err != nil {
 		return false, err
 	}
 	res, err := s.db.ExecContext(ctx, "INSERT INTO event_deliveries (rule_id, delivery, received_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", ruleID, delivery, now())

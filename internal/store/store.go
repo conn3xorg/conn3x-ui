@@ -286,6 +286,12 @@ var migrations = []string{
 			COALESCE(unixepoch(NEW.finished_at) - unixepoch(NEW.started_at), 0))
 		ON CONFLICT DO UPDATE SET runs = runs + 1, timed = timed + excluded.timed, seconds = seconds + excluded.seconds;
 	END;`,
+	// 23: the signature an event rule takes, conn3x-ui's or GitHub's
+	// (conn3xorg/conn3x#1881). Every rule made before this stays on
+	// conn3x-ui's. A GitHub rule keeps its delivery IDs for as long as it
+	// lasts, so the index keeps forgetting the others' cheap.
+	`ALTER TABLE event_rules ADD COLUMN signature TEXT NOT NULL DEFAULT 'conn3x' CHECK (signature IN ('conn3x', 'github'));
+	CREATE INDEX event_deliveries_received ON event_deliveries(received_at);`,
 }
 
 // Store is the database.
