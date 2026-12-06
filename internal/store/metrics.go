@@ -11,11 +11,9 @@ import "context"
 // keeps ANALYZE from picking runs_counts, which would sort every one of
 // the project's runs of that kind.
 const (
-	runCountsQuery = `SELECT p.name, r.kind, r.status, COUNT(*),
-		COUNT(r.started_at IS NOT NULL AND r.finished_at IS NOT NULL OR NULL),
-		COALESCE(SUM(unixepoch(r.finished_at) - unixepoch(r.started_at)), 0)
-		FROM runs r JOIN projects p ON p.id = r.project_id
-		GROUP BY r.project_id, r.kind, r.status`
+	runCountsQuery = `SELECT p.name, c.kind, c.status, c.runs, c.timed, c.seconds
+		FROM run_counts c JOIN projects p ON p.id = c.project_id
+		WHERE c.runs > 0 ORDER BY c.project_id, c.kind, c.status`
 	driftHostsQuery = `SELECT name, (SELECT COUNT(*) FROM run_hosts h WHERE h.run_id = last AND h.outcome = 'drift')
 		FROM (SELECT p.name, (SELECT id FROM runs INDEXED BY runs_project WHERE project_id = p.id AND kind = 'drift' AND outcome != '' ORDER BY id DESC LIMIT 1) AS last FROM projects p)
 		WHERE last IS NOT NULL ORDER BY name`
@@ -41,8 +39,8 @@ type RunCount struct {
 	Seconds               float64
 }
 
-// RunCounts counts every run by project, kind and status. It reads only
-// the runs_counts index, never the runs themselves.
+// RunCounts counts every run by project, kind and status. It reads the
+// run_counts table that triggers keep, never the runs themselves.
 func (s *Store) RunCounts(ctx context.Context) ([]RunCount, error) {
 	rows, err := s.db.QueryContext(ctx, runCountsQuery)
 	if err != nil {

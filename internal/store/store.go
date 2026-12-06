@@ -247,6 +247,45 @@ var migrations = []string{
 	// long each took, from this index alone rather than every run's row,
 	// which carries its event body (conn3xorg/conn3x#1889).
 	`CREATE INDEX runs_counts ON runs(project_id, kind, status, started_at, finished_at);`,
+	// 22: that index still made a scrape read every run, about 0.5 s at 1M
+	// runs with the store's only connection held (conn3xorg/conn3x#1890).
+	// run_counts keeps the totals, filled once from the runs there and
+	// then kept by triggers on every write to runs, whatever makes it.
+	`CREATE TABLE run_counts (
+		project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+		kind TEXT NOT NULL,
+		status TEXT NOT NULL,
+		runs INTEGER NOT NULL,
+		timed INTEGER NOT NULL,
+		seconds INTEGER NOT NULL,
+		PRIMARY KEY (project_id, kind, status)
+	) WITHOUT ROWID;
+	INSERT INTO run_counts SELECT project_id, kind, status, COUNT(*),
+		COUNT(started_at IS NOT NULL AND finished_at IS NOT NULL OR NULL),
+		COALESCE(SUM(unixepoch(finished_at) - unixepoch(started_at)), 0)
+		FROM runs GROUP BY project_id, kind, status;
+	CREATE TRIGGER run_counts_insert AFTER INSERT ON runs BEGIN
+		INSERT INTO run_counts VALUES (NEW.project_id, NEW.kind, NEW.status, 1,
+			NEW.started_at IS NOT NULL AND NEW.finished_at IS NOT NULL,
+			COALESCE(unixepoch(NEW.finished_at) - unixepoch(NEW.started_at), 0))
+		ON CONFLICT DO UPDATE SET runs = runs + 1, timed = timed + excluded.timed, seconds = seconds + excluded.seconds;
+	END;
+	CREATE TRIGGER run_counts_delete AFTER DELETE ON runs BEGIN
+		UPDATE run_counts SET runs = runs - 1,
+			timed = timed - (OLD.started_at IS NOT NULL AND OLD.finished_at IS NOT NULL),
+			seconds = seconds - COALESCE(unixepoch(OLD.finished_at) - unixepoch(OLD.started_at), 0)
+		WHERE project_id = OLD.project_id AND kind = OLD.kind AND status = OLD.status;
+	END;
+	CREATE TRIGGER run_counts_update AFTER UPDATE OF project_id, kind, status, started_at, finished_at ON runs BEGIN
+		UPDATE run_counts SET runs = runs - 1,
+			timed = timed - (OLD.started_at IS NOT NULL AND OLD.finished_at IS NOT NULL),
+			seconds = seconds - COALESCE(unixepoch(OLD.finished_at) - unixepoch(OLD.started_at), 0)
+		WHERE project_id = OLD.project_id AND kind = OLD.kind AND status = OLD.status;
+		INSERT INTO run_counts VALUES (NEW.project_id, NEW.kind, NEW.status, 1,
+			NEW.started_at IS NOT NULL AND NEW.finished_at IS NOT NULL,
+			COALESCE(unixepoch(NEW.finished_at) - unixepoch(NEW.started_at), 0))
+		ON CONFLICT DO UPDATE SET runs = runs + 1, timed = timed + excluded.timed, seconds = seconds + excluded.seconds;
+	END;`,
 }
 
 // Store is the database.
