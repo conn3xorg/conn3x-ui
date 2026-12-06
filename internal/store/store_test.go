@@ -370,6 +370,21 @@ func TestMigrateKeepsProjects(t *testing.T) {
 	}
 }
 
+// An event rule made before rules had a payload stays an Alertmanager rule.
+func TestMigrateKeepsEventRulesAlertmanager(t *testing.T) {
+	path := openAt(t, 19, `INSERT INTO projects (id, name, git_url, git_ref, path, conn3x_path, env, created_at, updated_at) VALUES (1, 'old', 'u', 'main', '.', 'conn3x', '', 't', 't');
+	INSERT INTO event_rules (project_id, name, secret, alertname, labels, created_at) VALUES (1, 'disk', x'00', 'DiskFull', 'severity=critical', 't')`)
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rules, err := s.EventRules(context.Background(), 1)
+	if err != nil || len(rules) != 1 || rules[0].Payload != PayloadAlertmanager || rules[0].Alertname != "DiskFull" {
+		t.Errorf("%+v %v", rules, err)
+	}
+}
+
 // openAt makes a database with only the first version migrations, runs
 // query in it, and returns its path for Open to bring up to date.
 func openAt(t *testing.T, version int, query string) string {

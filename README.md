@@ -272,6 +272,7 @@ A disk fills up at 3am. Alertmanager knows; the UI doesn't. An **event rule** cl
 A site admin adds rules under **Event rules** on the project page. A rule has:
 
 - a **name**,
+- the payload it **reads**: **Alertmanager alerts**, the default, or **any JSON webhook**, described below,
 - an **alertname** and **labels**, `LABEL=VALUE` lines, that a firing Alertmanager alert must all have. Leave both empty and any request signed with the rule's secret starts a run,
 - what the run does about drift: **reports it**, **corrects it** or **converges**,
 - a **debounce**, 1 to 1440 minutes. After the rule starts a run, events in that time are folded into it, so a flood of alerts is one run.
@@ -305,9 +306,50 @@ The run shows in **Runs** as started by its rule, with the event that started it
 
 An alert usually says which host it's about. Give a rule a **host from label**, such as `instance`, and its run is limited to that host with `-limit =web3`, so a full disk on `web3` checks `web3` and nothing else. The `=` means that exact host, never a group that happens to share its name; it needs Conn3x v0.25.0 or later, which the image has. An older `conn3x` reads `=web3` as a name no host has, so the run finds no hosts rather than too many. An alert about a host the project doesn't have fails its run, with the reason in the log, rather than reading as no drift for a host nothing checked. With Conn3x v0.26.0 or later, a grouped alert where only some hosts are missing names them in the run's log. Drift found on the hosts that were checked still counts, and is still corrected; a run that found none fails instead, since it can't vouch for the hosts it never reached. A port after the name, as in `web3:9100`, is dropped. The value must be one host name: a glob, a list, `all` or anything else is refused. When Alertmanager groups several alerts, the run covers each of their hosts.
 
-**Variables from labels** take `VARIABLE=LABEL` lines, such as `mount=mountpoint`, and the run gets `TF_VAR_mount` set to that label's value. The circuit's variable checks it like any input, with its type and `validation`, and the value never reaches a shell or a file path the UI builds. Grouped alerts must agree on each value, or nothing starts. Both settings need an alertname or labels to match, since only an alert has labels to read. A refused event gets 422 with the reason, and the plan and apply after a correcting run use the same hosts and variables.
+**Variables from labels** take `VARIABLE=LABEL` lines, such as `mount=mountpoint`, and the run gets `TF_VAR_mount` set to that label's value. The circuit's variable checks it like any input, with its type and `validation`, and the value never reaches a shell or a file path the UI builds. Grouped alerts must agree on each value, or nothing starts. For an Alertmanager rule, both settings need an alertname or labels to match, since only an alert has labels to read. A refused event gets 422 with the reason, and the plan and apply after a correcting run use the same hosts and variables.
 
-Not yet: keeping parts of an event out of the run page.
+### Any JSON webhook
+
+GitHub, GitLab and ticket systems send their own JSON, not Alertmanager's. A rule that reads **any JSON webhook** names values in the body by dotted path instead of by label: `ref`, `repository.full_name`, `client_payload.host`.
+
+- **Labels** become `PATH=VALUE` lines, and every one must match. A JSON rule needs at least one, so a ping or an unrelated event doesn't start a run, and it has no alertname.
+- **Host from label** becomes a path, checked exactly as the label is: one host name, no `all`, no glob, no list, and the run gets `-limit =host`.
+- **Variables from labels** become `VARIABLE=PATH` lines, with the same checks: a value of at most 1,024 characters, no control characters, passed as `TF_VAR_VARIABLE`.
+
+Only strings, numbers and bools compare. A number compares as it's written in the body, so `repository.id=1296269` matches `1296269` but not `1.296269e6`; a bool is `true` or `false`. An object, a list, `null` and a path that isn't there never match, and read as empty for a host or a variable, which refuses the event. A path is keys joined by dots, each of letters, digits, `-` and `_`. That means a key with a dot or any other character in it can't be named, and neither can a list element: `commits.0` reads a key called `0`, never the first commit. Nothing is evaluated. There's no JSONPath, no wildcard and no template.
+
+A JSON rule takes signed requests only. A bearer token proves the sender knows the secret but says nothing about the body, and a JSON body picks hosts and values, so a bearer token to a JSON rule gets 401.
+
+GitHub signs its own way, so put something that signs as above between the two, such as a workflow step or a small relay. A push to `main` of `acme/infra`, from a GitHub Actions workflow with the secret in `CONN3X_HOOK_SECRET`:
+
+```yaml
+on:
+  push:
+    branches: [main]
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          SECRET: ${{ secrets.CONN3X_HOOK_SECRET }}
+          EVENT: ${{ github.event_path }}
+        run: |
+          ts=$(date +%s); id="gh-${{ github.run_id }}-${{ github.run_attempt }}"
+          sig=$( { printf '%s.%s.' "$ts" "$id"; cat "$EVENT"; } | openssl dgst -sha256 -hmac "$SECRET" -hex | cut -d' ' -f2)
+          curl -fsS -X POST https://conn3x.example.com/hooks/4 -H "X-Conn3x-Timestamp: $ts" \
+            -H "X-Conn3x-Delivery: $id" -H "X-Conn3x-Signature: sha256=$sig" --data-binary @"$EVENT"
+```
+
+The rule reads **any JSON webhook** and matches:
+
+```
+ref=refs/heads/main
+repository.full_name=acme/infra
+```
+
+A push to another branch gets `"no match"`. For a ticket that names a host, such as `{"action":"rebuild","client_payload":{"host":"web3","version":"1.4.2"}}`, match `action=rebuild`, take the host from `client_payload.host` and set `app_version=client_payload.version`.
+
+Not yet: keeping parts of an event out of the run page, list elements in paths, and GitHub's own `X-Hub-Signature-256` header.
 
 ## The fleet store
 

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -34,6 +35,10 @@ var (
 	// hostName is one host, with no glob or list, so an alert can't widen
 	// the run past the host it names.
 	hostName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$`)
+	// jsonPath is object keys joined by dots. A key with a dot or any
+	// other character can't be named, and a list element can't either: a
+	// digit names an object key, never an index.
+	jsonPath = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}(\.[A-Za-z0-9_-]{1,64}){0,15}$`)
 )
 
 // ruleForm reads an event rule from the form, or says what's wrong with it.
@@ -44,9 +49,26 @@ func ruleForm(r *http.Request, projectID int64) (store.EventRule, error) {
 		Alertname: strings.TrimSpace(r.PostFormValue("alertname")),
 		Labels:    strings.TrimSpace(strings.ReplaceAll(r.PostFormValue("labels"), "\r\n", "\n")),
 		Mode:      r.PostFormValue("mode"),
+		Payload:   r.PostFormValue("payload"),
 	}
 	if !ruleName.MatchString(e.Name) {
 		return e, errors.New("an event rule's name is 1 to 64 letters, digits, - and _")
+	}
+	// key is what names a value in the body: a label or, for JSON, a path.
+	key, keyKind := labelName, "a Prometheus label name"
+	switch e.Payload {
+	case "", store.PayloadAlertmanager:
+		e.Payload = store.PayloadAlertmanager
+	case store.PayloadJSON:
+		key, keyKind = jsonPath, "a dotted path of letters, digits, - and _"
+		if e.Alertname != "" {
+			return e, errors.New("a JSON rule has no alertname; match on a path instead")
+		}
+		if e.Labels == "" {
+			return e, errors.New("a JSON rule needs at least one PATH=VALUE to match, so not every signed request starts a run")
+		}
+	default:
+		return e, errors.New("pick the payload the rule reads")
 	}
 	if len(e.Alertname) > 200 {
 		return e, errors.New("the alertname is longer than 200 characters")
@@ -56,13 +78,13 @@ func ruleForm(r *http.Request, projectID int64) (store.EventRule, error) {
 			continue
 		}
 		k, _, ok := strings.Cut(l, "=")
-		if !ok || !labelName.MatchString(strings.TrimSpace(k)) {
-			return e, fmt.Errorf("%q isn't LABEL=VALUE with a Prometheus label name", l)
+		if !ok || !key.MatchString(strings.TrimSpace(k)) {
+			return e, fmt.Errorf("%q isn't KEY=VALUE with %s", l, keyKind)
 		}
 	}
 	e.LimitLabel = strings.TrimSpace(r.PostFormValue("limit_label"))
-	if e.LimitLabel != "" && !labelName.MatchString(e.LimitLabel) {
-		return e, fmt.Errorf("%q isn't a Prometheus label name", e.LimitLabel)
+	if e.LimitLabel != "" && !key.MatchString(e.LimitLabel) {
+		return e, fmt.Errorf("%q isn't %s", e.LimitLabel, keyKind)
 	}
 	e.Vars = strings.TrimSpace(strings.ReplaceAll(r.PostFormValue("vars"), "\r\n", "\n"))
 	for _, l := range strings.Split(e.Vars, "\n") {
@@ -70,8 +92,8 @@ func ruleForm(r *http.Request, projectID int64) (store.EventRule, error) {
 			continue
 		}
 		v, label, ok := strings.Cut(l, "=")
-		if !ok || !varName.MatchString(strings.TrimSpace(v)) || !labelName.MatchString(strings.TrimSpace(label)) {
-			return e, fmt.Errorf("%q isn't VARIABLE=LABEL", l)
+		if !ok || !varName.MatchString(strings.TrimSpace(v)) || !key.MatchString(strings.TrimSpace(label)) {
+			return e, fmt.Errorf("%q isn't VARIABLE=KEY with %s", l, keyKind)
 		}
 	}
 	if (e.LimitLabel != "" || e.Vars != "") && e.Alertname == "" && e.Labels == "" {
@@ -109,7 +131,7 @@ func (s *Server) createEventRule(w http.ResponseWriter, r *http.Request) {
 		s.projectPage(w, r, p, p, role, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.audit(r.Context(), sess(r).user, p, "event rule create", fmt.Sprintf("%s, mode %s, debounce %d minutes", e.Name, e.Mode, e.DebounceMinutes))
+	s.audit(r.Context(), sess(r).user, p, "event rule create", fmt.Sprintf("%s, %s, mode %s, debounce %d minutes", e.Name, e.Payload, e.Mode, e.DebounceMinutes))
 	s.projectPageWith(w, r, p, p, role, http.StatusOK, "", map[string]any{"NewRule": map[string]any{
 		"Rule": e, "Secret": hex.EncodeToString(secret), "Path": fmt.Sprintf("/hooks/%d", e.ID),
 	}})
@@ -175,6 +197,9 @@ type alertmanager struct {
 // whether the event is one the rule runs for: with no alertname or labels,
 // any event, with no alerts to read.
 func matchingAlerts(e store.EventRule, body []byte) ([]map[string]string, bool) {
+	if e.Payload == store.PayloadJSON {
+		return matchingJSON(e, body)
+	}
 	pairs := e.LabelPairs()
 	if e.Alertname == "" && len(pairs) == 0 {
 		return nil, true
@@ -202,6 +227,62 @@ func matchingAlerts(e store.EventRule, body []byte) ([]map[string]string, bool) 
 	return out, len(out) > 0
 }
 
+// matchingJSON says whether a JSON body has every PATH=VALUE of the rule,
+// and returns it as one "alert" whose labels are the paths the rule's host
+// and variables read, so eventInput checks them as it checks labels. Only
+// a string, number or bool has a value: a number as written in the body,
+// a bool as true or false. A missing path, null, an object or a list has
+// none, so it never matches and reads as empty.
+func matchingJSON(e store.EventRule, body []byte) ([]map[string]string, bool) {
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.UseNumber()
+	var doc any
+	if d.Decode(&doc) != nil {
+		return nil, false
+	}
+	for _, kv := range e.LabelPairs() {
+		if v, ok := jsonValue(doc, kv[0]); !ok || v != kv[1] {
+			return nil, false
+		}
+	}
+	labels := map[string]string{}
+	for _, path := range append([]string{e.LimitLabel}, varPaths(e)...) {
+		labels[path], _ = jsonValue(doc, path)
+	}
+	return []map[string]string{labels}, true
+}
+
+func varPaths(e store.EventRule) []string {
+	var out []string
+	for _, kv := range e.VarPairs() {
+		out = append(out, kv[1])
+	}
+	return out
+}
+
+// jsonValue reads the string, number or bool at a dotted path. Nothing is
+// evaluated: each part is an object key.
+func jsonValue(doc any, path string) (string, bool) {
+	for k := range strings.SplitSeq(path, ".") {
+		m, ok := doc.(map[string]any)
+		if !ok {
+			return "", false
+		}
+		if doc, ok = m[k]; !ok {
+			return "", false
+		}
+	}
+	switch v := doc.(type) {
+	case string:
+		return v, true
+	case json.Number:
+		return v.String(), true
+	case bool:
+		return strconv.FormatBool(v), true
+	}
+	return "", false
+}
+
 // eventInput is what a run takes from the alerts that matched: the hosts
 // in the rule's limit label, joined for -limit as "=" terms, so each is
 // that host by its exact name and never a group, and its variables. Each
@@ -209,6 +290,10 @@ func matchingAlerts(e store.EventRule, body []byte) ([]map[string]string, bool) 
 // must agree on each variable. It says why when they don't.
 func eventInput(e store.EventRule, alerts []map[string]string) (store.EventInput, string) {
 	var in store.EventInput
+	src := "label"
+	if e.Payload == store.PayloadJSON {
+		src = "path"
+	}
 	if e.LimitLabel != "" {
 		seen := map[string]bool{}
 		var hosts []string
@@ -221,7 +306,7 @@ func eventInput(e store.EventRule, alerts []map[string]string) (store.EventInput
 			}
 			// "all" is every host to -limit.
 			if !hostName.MatchString(h) || strings.EqualFold(h, "all") {
-				return in, fmt.Sprintf("label %s is %q, which isn't one host name", e.LimitLabel, a[e.LimitLabel])
+				return in, fmt.Sprintf("%s %s is %q, which isn't one host name", src, e.LimitLabel, a[e.LimitLabel])
 			}
 			if !seen[h] {
 				seen[h] = true
@@ -238,7 +323,7 @@ func eventInput(e store.EventRule, alerts []map[string]string) (store.EventInput
 			}
 		}
 		if v == "" || len(v) > 1024 || strings.ContainsFunc(v, unicode.IsControl) {
-			return in, fmt.Sprintf("label %s, which sets %s, is empty, longer than 1024 characters or has a control character", kv[1], kv[0])
+			return in, fmt.Sprintf("%s %s, which sets %s, is empty, longer than 1024 characters or has a control character", src, kv[1], kv[0])
 		}
 		in.Env = append(in.Env, "TF_VAR_"+kv[0]+"="+v)
 	}
@@ -274,6 +359,12 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 	// An unknown rule and a wrong secret look the same from outside.
 	if !ok {
 		hookReply(w, http.StatusUnauthorized, map[string]any{"error": "not signed with this rule's secret, or the timestamp is more than 5 minutes off"})
+		return
+	}
+	// A bearer token has nothing tying it to the body, so a JSON rule,
+	// whose body picks hosts and values, takes signed requests only.
+	if !signed && rule.Payload == store.PayloadJSON {
+		hookReply(w, http.StatusUnauthorized, map[string]any{"error": "a JSON rule takes signed requests only, not a bearer token"})
 		return
 	}
 	if signed {

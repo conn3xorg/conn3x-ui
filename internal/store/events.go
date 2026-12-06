@@ -17,6 +17,10 @@ type EventRule struct {
 	ID        int64
 	ProjectID int64
 	Name      string
+	// Payload is the body the rule reads: PayloadAlertmanager or
+	// PayloadJSON. A JSON rule reads Labels as PATH=VALUE lines, LimitLabel
+	// as a path and Vars as VAR=PATH lines, each path dotted into the body.
+	Payload string
 	// Alertname and Labels are what an Alertmanager alert must have for the
 	// rule to start a run: an alertname, and LABEL=VALUE lines. Both empty
 	// matches any signed request.
@@ -38,6 +42,12 @@ type EventRule struct {
 	CreatedAt       string
 }
 
+// The payloads an event rule reads.
+const (
+	PayloadAlertmanager = "alertmanager"
+	PayloadJSON         = "json"
+)
+
 // LabelPairs is Labels as name and value pairs, blank lines dropped.
 func (e EventRule) LabelPairs() [][2]string { return pairs(e.Labels) }
 
@@ -55,11 +65,11 @@ func pairs(lines string) [][2]string {
 	return out
 }
 
-const ruleCols = "id, project_id, name, alertname, labels, limit_label, vars, mode, debounce_minutes, last_started_at, created_at"
+const ruleCols = "id, project_id, name, payload, alertname, labels, limit_label, vars, mode, debounce_minutes, last_started_at, created_at"
 
 func scanRule(row interface{ Scan(...any) error }) (EventRule, error) {
 	var e EventRule
-	err := row.Scan(&e.ID, &e.ProjectID, &e.Name, &e.Alertname, &e.Labels, &e.LimitLabel, &e.Vars, &e.Mode, &e.DebounceMinutes, &e.LastStartedAt, &e.CreatedAt)
+	err := row.Scan(&e.ID, &e.ProjectID, &e.Name, &e.Payload, &e.Alertname, &e.Labels, &e.LimitLabel, &e.Vars, &e.Mode, &e.DebounceMinutes, &e.LastStartedAt, &e.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -85,8 +95,11 @@ func (s *Store) CreateEventRule(ctx context.Context, e EventRule) (EventRule, []
 	rand.Read(nonce)
 	sealed := s.aead.Seal(nonce, nonce, secret, ruleAD(e.ProjectID, e.Name))
 	e.CreatedAt = now()
-	res, err := s.db.ExecContext(ctx, "INSERT INTO event_rules (project_id, name, secret, alertname, labels, limit_label, vars, mode, debounce_minutes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		e.ProjectID, e.Name, sealed, e.Alertname, e.Labels, e.LimitLabel, e.Vars, e.Mode, e.DebounceMinutes, e.CreatedAt)
+	if e.Payload == "" {
+		e.Payload = PayloadAlertmanager
+	}
+	res, err := s.db.ExecContext(ctx, "INSERT INTO event_rules (project_id, name, secret, payload, alertname, labels, limit_label, vars, mode, debounce_minutes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		e.ProjectID, e.Name, sealed, e.Payload, e.Alertname, e.Labels, e.LimitLabel, e.Vars, e.Mode, e.DebounceMinutes, e.CreatedAt)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return e, nil, fmt.Errorf("this project already has an event rule called %s", e.Name)

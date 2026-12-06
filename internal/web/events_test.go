@@ -383,3 +383,165 @@ func TestEventLimitAndVars(t *testing.T) {
 		t.Error("the run page says No drift for a run that didn't check phantom")
 	}
 }
+
+// pushEvent is the shape of a GitHub push webhook, cut down.
+func pushEvent(ref string, forced bool) string {
+	return fmt.Sprintf(`{"ref":%q,"before":"6113728f27ae82c7b1a177c8d03f9e96e0adf246","after":"0000000000000000000000000000000000000000","base_ref":null,"created":false,"deleted":false,"forced":%t,
+"repository":{"id":1296269,"node_id":"MDEwOlJlcG9zaXRvcnkxMjk2MjY5","name":"infra","full_name":"acme/infra","private":true,"owner":{"login":"acme","id":1},"topics":["iac"]},
+"pusher":{"name":"octocat","email":"octocat@example.com"},"sender":{"login":"octocat","id":1},
+"commits":[{"id":"0d1a26e67d8f5eaf1f6ba5c57fc3c7d91ac0fd1c","message":"Update main.tf","added":[],"removed":[],"modified":["main.tf"]}],
+"head_commit":{"id":"0d1a26e67d8f5eaf1f6ba5c57fc3c7d91ac0fd1c","message":"Update main.tf"}}`, ref, forced)
+}
+
+// A JSON rule's PATH=VALUE lines compare strings, numbers as written and
+// bools; an object, a list, null or a missing path never matches, and
+// neither does a body that isn't JSON.
+func TestMatchingJSON(t *testing.T) {
+	body := []byte(pushEvent("refs/heads/main", false))
+	for labels, want := range map[string]bool{
+		"ref=refs/heads/main\nrepository.full_name=acme/infra": true,
+		"ref=refs/heads/dev":                    false,
+		"repository.id=1296269":                 true,
+		"repository.id=1296270":                 false,
+		"forced=false\nrepository.private=true": true,
+		"forced=true":                           false,
+		"repository=":                           false,
+		"repository.owner=":                     false,
+		"commits=":                              false,
+		"repository.topics=":                    false,
+		"base_ref=":                             false,
+		"base_ref=null":                         false,
+		"no.such.path=":                         false,
+		"ref.deeper=":                           false,
+	} {
+		_, got := matchingJSON(store.EventRule{Payload: store.PayloadJSON, Labels: labels}, body)
+		if got != want {
+			t.Errorf("%q: matched %t, want %t", labels, got, want)
+		}
+	}
+	if _, got := matchingJSON(store.EventRule{Payload: store.PayloadJSON, Labels: "ref=x"}, []byte("not json")); got {
+		t.Error("a body that isn't JSON matched")
+	}
+}
+
+// A JSON rule matches a GitHub push on its branch and repository and not
+// another branch's, refuses a bearer token, and takes the host and
+// variables from paths under the same checks as labels: one host name,
+// and a value that reaches the run, and the plan after it, as TF_VAR_.
+func TestEventJSON(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if err := e.st.SetKey(bytes.Repeat([]byte{7}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	exe, _ := os.Executable()
+	repo, _ := gitServer(t, map[string]string{"main.tf": "# circuits\n"})
+	pid, err := e.st.CreateProject(ctx, store.Project{Name: "web", GitURL: repo, GitRef: "main", Path: ".", Conn3xPath: exe, Env: "CONN3X_FAKE=driftfix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+
+	push, secret, err := e.st.CreateEventRule(ctx, store.EventRule{ProjectID: pid, Name: "push", Payload: store.PayloadJSON, Labels: "ref=refs/heads/main\nrepository.full_name=acme/infra", Mode: store.ModeReport, DebounceMinutes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	main := pushEvent("refs/heads/main", false)
+	if code, out := hookPost(t, e.base, push.ID, main, map[string]string{"Authorization": "Bearer " + hex.EncodeToString(secret)}); code != http.StatusUnauthorized {
+		t.Errorf("bearer token to a JSON rule: %d %v, want 401", code, out)
+	}
+	if code, out := hookPost(t, e.base, push.ID, pushEvent("refs/heads/dev", false), signed(secret, pushEvent("refs/heads/dev", false), "p1", now)); code != http.StatusAccepted || out["result"] != "no match" {
+		t.Errorf("another branch: %d %v, want no match", code, out)
+	}
+	if code, out := hookPost(t, e.base, push.ID, main, signed(secret, main, "p2", now)); code != http.StatusAccepted || out["result"] != "started" {
+		t.Errorf("main: %d %v, want started", code, out)
+	}
+	e.runner.Wait()
+
+	rebuild, rebuildSecret, err := e.st.CreateEventRule(ctx, store.EventRule{ProjectID: pid, Name: "rebuild", Payload: store.PayloadJSON, Labels: "action=rebuild", LimitLabel: "client_payload.host", Vars: "app_version=client_payload.version", Mode: store.ModeCorrect, DebounceMinutes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatch := func(host string) string {
+		return `{"action":"rebuild","client_payload":{"host":` + host + `,"version":"1.4.2"}}`
+	}
+	for i, host := range []string{`"web*"`, `"all"`, `"web1,web2"`, `"web1 web2"`, `""`, `{"name":"web1"}`, `["web1"]`, `null`} {
+		body := dispatch(host)
+		if code, out := hookPost(t, e.base, rebuild.ID, body, signed(rebuildSecret, body, fmt.Sprintf("r%d", i), now)); code != http.StatusUnprocessableEntity {
+			t.Errorf("host %s: %d %v, want 422", host, code, out)
+		}
+	}
+	noVersion := `{"action":"rebuild","client_payload":{"host":"web1"}}`
+	if code, out := hookPost(t, e.base, rebuild.ID, noVersion, signed(rebuildSecret, noVersion, "r-nov", now)); code != http.StatusUnprocessableEntity {
+		t.Errorf("no version: %d %v, want 422", code, out)
+	}
+	body := dispatch(`"web1"`)
+	code, out := hookPost(t, e.base, rebuild.ID, body, signed(rebuildSecret, body, "r-ok", now))
+	if code != http.StatusAccepted || out["result"] != "started" {
+		t.Fatalf("rebuild web1: %d %v", code, out)
+	}
+	e.runner.Wait()
+	in, err := e.st.RunEventInput(ctx, int64(out["run"].(float64)))
+	if err != nil || in.Limit != "=web1" || fmt.Sprint(in.Env) != "[TF_VAR_app_version=1.4.2]" {
+		t.Errorf("input %+v, %v", in, err)
+	}
+	plan, err := e.st.LastRun(ctx, pid, store.KindPlan)
+	if err != nil || plan.EventRule != "rebuild" {
+		t.Fatalf("plan %+v, %v", plan, err)
+	}
+	lines, _, err := e.st.Events(ctx, plan.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	for _, l := range lines {
+		log.Write(l)
+	}
+	if !strings.Contains(log.String(), "var app_version=1.4.2") {
+		t.Errorf("the plan didn't get TF_VAR_app_version:\n%s", log.String())
+	}
+}
+
+// The form makes a JSON rule and refuses one with an alertname, with
+// nothing to match, or with a path that isn't dotted keys.
+func TestEventRuleFormJSON(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	if err := e.st.SetKey(bytes.Repeat([]byte{7}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	e.login(t)
+	exe, _ := os.Executable()
+	path := e.createProject(t, "web", "https://example.com/r.git", ".", exe, "")
+	csrf := e.csrf(path)
+	ok := url.Values{"csrf": {csrf}, "name": {"push"}, "payload": {"json"}, "labels": {"ref=refs/heads/main\r\nrepository.full_name=acme/infra"}, "limit_label": {"client_payload.host"}, "vars": {"sha=head_commit.id"}, "mode": {"report"}, "debounce": {"5"}}
+	if resp := e.post(path+"/events", ok); resp.StatusCode != http.StatusOK {
+		t.Fatalf("create: %d", resp.StatusCode)
+	}
+	for _, bad := range []url.Values{
+		{"name": {"x"}, "payload": {"xml"}, "labels": {"a=b"}},
+		{"name": {"x"}, "payload": {"json"}, "alertname": {"DiskFull"}, "labels": {"a=b"}},
+		{"name": {"x"}, "payload": {"json"}},
+		{"name": {"x"}, "payload": {"json"}, "labels": {"commits[0].id=abc"}},
+		{"name": {"x"}, "payload": {"json"}, "labels": {"a..b=c"}},
+		{"name": {"x"}, "payload": {"json"}, "labels": {"$.ref=c"}},
+		{"name": {"x"}, "payload": {"json"}, "labels": {"a=b"}, "limit_label": {"client_payload.host[0]"}},
+		{"name": {"x"}, "payload": {"json"}, "labels": {"a=b"}, "vars": {"v={{.ref}}"}},
+		{"name": {"x"}, "labels": {"repository.full_name=acme/infra"}},
+	} {
+		bad.Set("csrf", csrf)
+		bad.Set("mode", "report")
+		bad.Set("debounce", "5")
+		if resp := e.post(path+"/events", bad); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%v: %d, want 400", bad, resp.StatusCode)
+		}
+	}
+	pid, _ := strconv.ParseInt(strings.TrimPrefix(path, "/projects/"), 10, 64)
+	rules, err := e.st.EventRules(ctx, pid)
+	if err != nil || len(rules) != 1 || rules[0].Payload != store.PayloadJSON || rules[0].LimitLabel != "client_payload.host" || rules[0].Vars != "sha=head_commit.id" || len(rules[0].LabelPairs()) != 2 {
+		t.Fatalf("rules %+v, %v", rules, err)
+	}
+	if _, page := e.get(path); !strings.Contains(page, "JSON: ref=refs/heads/main repository.full_name=acme/infra") {
+		t.Error("the rules table doesn't show the JSON rule's paths")
+	}
+}

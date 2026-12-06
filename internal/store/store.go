@@ -239,6 +239,10 @@ var migrations = []string{
 	// before this stays read.
 	`ALTER TABLE api_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'read' CHECK (scope IN ('read', 'run'));
 	ALTER TABLE api_tokens ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE;`,
+	// 20: the payload an event rule reads, Alertmanager's or any JSON
+	// (conn3xorg/conn3x#1850). Every rule made before this stays
+	// Alertmanager.
+	`ALTER TABLE event_rules ADD COLUMN payload TEXT NOT NULL DEFAULT 'alertmanager' CHECK (payload IN ('alertmanager', 'json'));`,
 }
 
 // Store is the database.
