@@ -295,7 +295,7 @@ Anything else signs each request. Send `X-Conn3x-Timestamp`, the time in Unix se
 
 ```sh
 ts=$(date +%s); id=$(uuidgen); body='{"reason":"deploy finished"}'
-sig=$(printf '%s.%s.%s' "$ts" "$id" "$body" | openssl dgst -sha256 -hmac "$SECRET" -hex | cut -d' ' -f2)
+sig=$(printf '%s.%s.%s' "$ts" "$id" "$body" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$SECRET" -hex | cut -d' ' -f2)
 curl -X POST https://conn3x.example.com/hooks/3 -H "X-Conn3x-Timestamp: $ts" \
   -H "X-Conn3x-Delivery: $id" -H "X-Conn3x-Signature: sha256=$sig" -d "$body"
 ```
@@ -335,7 +335,7 @@ jobs:
           EVENT: ${{ github.event_path }}
         run: |
           ts=$(date +%s); id="gh-${{ github.run_id }}-${{ github.run_attempt }}"
-          sig=$( { printf '%s.%s.' "$ts" "$id"; cat "$EVENT"; } | openssl dgst -sha256 -hmac "$SECRET" -hex | cut -d' ' -f2)
+          sig=$( { printf '%s.%s.' "$ts" "$id"; cat "$EVENT"; } | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$SECRET" -hex | cut -d' ' -f2)
           curl -fsS -X POST https://conn3x.example.com/hooks/4 -H "X-Conn3x-Timestamp: $ts" \
             -H "X-Conn3x-Delivery: $id" -H "X-Conn3x-Signature: sha256=$sig" --data-binary @"$EVENT"
 ```
