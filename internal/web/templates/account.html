@@ -16,13 +16,13 @@
 </form>
 {{end}}
 <h2>API tokens</h2>
-<p>A token lets a script read <code>/api/v1/</code> as you, with your roles, by sending <code>Authorization: Bearer</code> and the token. It can only read.</p>
+<p>A token lets a script use <code>/api/v1/</code> as you, with your roles, by sending <code>Authorization: Bearer</code> and the token. A <strong>read</strong> token can only read. A <strong>run</strong> token can also start a plan or a drift check wherever you're a planner, or on just the one project you pick; a plan still waits for someone to approve it here.</p>
 {{with .Data.NewToken}}<p class="shown">Your new token is <code>{{.}}</code>. Copy it now: it isn't shown again.</p>{{end}}
 {{if .Data.Tokens}}
 <table>
-  <tr><th>Name</th><th>Made</th><th>Expires</th><th>Last used</th><th></th></tr>
+  <tr><th>Name</th><th>Scope</th><th>Made</th><th>Expires</th><th>Last used</th><th></th></tr>
   {{range .Data.Tokens}}
-  <tr><td class="act">{{.Name}}</td><td>{{.CreatedAt}}</td><td>{{.ExpiresAt}}</td><td>{{or .LastUsedAt "never"}}</td>
+  <tr><td class="act">{{.Name}}</td><td>{{.Scope}}{{with .ProjectName}} on {{.}}{{end}}</td><td>{{.CreatedAt}}</td><td>{{.ExpiresAt}}</td><td>{{or .LastUsedAt "never"}}</td>
     <td><form method="post" action="/account/tokens/{{.ID}}/delete" onsubmit="return confirm('Revoke the token {{.Name}}?')">
       <input type="hidden" name="csrf" value="{{$.CSRF}}"><button class="danger">Revoke</button></form></td></tr>
   {{end}}
@@ -34,6 +34,12 @@
   <input id="token_name" name="name" placeholder="inventory script" maxlength="64" required>
   <label for="token_days">Lasts, in days</label>
   <input id="token_days" name="days" type="number" min="1" max="365" value="90" required>
+  <label for="token_scope">Scope</label>
+  <select id="token_scope" name="scope"><option value="read" selected>read</option><option value="run">run: also start plans and drift checks</option></select>
+  {{if .Data.Projects}}<label for="token_project">Run on</label>
+  <select id="token_project" name="project"><option value="0" selected>any project where I'm a planner</option>
+    {{range .Data.Projects}}<option value="{{.ID}}">{{.Name}} only</option>{{end}}</select>
+  <small>For a run token. Binding it to one project is safer.</small>{{end}}
   <p><button class="primary">Make a token</button></p>
 </form>
 {{end}}

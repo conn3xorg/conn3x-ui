@@ -671,3 +671,26 @@ func TestRotateKey(t *testing.T) {
 		t.Errorf("audit: %+v", log)
 	}
 }
+
+// A token made before tokens had a scope stays read-only, bound to no
+// project.
+func TestMigrateKeepsTokensRead(t *testing.T) {
+	path := openAt(t, 18, "INSERT INTO users (name, password_hash, created_at) VALUES ('admin', 'x', 't');"+
+		"INSERT INTO api_tokens (user_id, name, hash, created_at, expires_at) VALUES (1, 'old', '"+tokenHash(TokenPrefix+"old")+"', 't', '9999')")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	toks, err := s.APITokens(ctx, 1)
+	if err != nil || len(toks) != 1 || toks[0].Scope != ScopeRead || toks[0].ProjectID != 0 {
+		t.Fatalf("%+v %v", toks, err)
+	}
+	if _, tok, err := s.TokenUser(ctx, TokenPrefix+"old"); err != nil || tok.Scope != ScopeRead {
+		t.Errorf("%+v %v", tok, err)
+	}
+	if _, err := s.db.Exec("UPDATE api_tokens SET scope='admin'"); err == nil {
+		t.Error("a scope other than read or run was kept")
+	}
+}

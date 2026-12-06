@@ -5,9 +5,13 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
+	"github.com/conn3xorg/conn3x-ui/internal/run"
 	"github.com/conn3xorg/conn3x-ui/internal/store"
 )
 
@@ -80,4 +84,88 @@ func (s *Server) apiResults(w http.ResponseWriter, r *http.Request, f store.Resu
 		return
 	}
 	apiJSON(w, map[string]any{"results": results, "truncated": len(results) == apiLimit})
+}
+
+// maxAPIBody is the largest body a request to start a run may send.
+const maxAPIBody = 64 << 10
+
+func (s *Server) apiPlan(w http.ResponseWriter, r *http.Request) {
+	s.apiStart(w, r, store.KindPlan)
+}
+
+func (s *Server) apiDrift(w http.ResponseWriter, r *http.Request) {
+	s.apiStart(w, r, store.KindDrift)
+}
+
+// apiStart starts a plan or a drift check of a project, as the user the
+// token acts for, with their role on it now: planner or above, as in the
+// browser. A token bound to a project starts runs only there. A plan may
+// take {"variables": {...}}, held to the project's list as in the browser.
+// Nothing here applies: a plan still waits for someone to approve it.
+func (s *Server) apiStart(w http.ResponseWriter, r *http.Request, kind string) {
+	se := sess(r)
+	if se.api.ProjectID != 0 && se.api.ProjectID != id(r) {
+		apiError(w, http.StatusForbidden, "this token can only start runs on "+se.api.ProjectName)
+		return
+	}
+	p, err := s.Store.Project(r.Context(), id(r))
+	if errors.Is(err, store.ErrNotFound) {
+		apiError(w, http.StatusNotFound, "no such project")
+		return
+	}
+	role := ""
+	if err == nil {
+		role, err = s.role(r, p.ID)
+	}
+	if err != nil {
+		s.Log.Printf("api: %v", err)
+		apiError(w, http.StatusInternalServerError, "the project couldn't be read")
+		return
+	}
+	if !store.RoleAtLeast(role, store.RolePlanner) {
+		apiError(w, http.StatusForbidden, fmt.Sprintf("that needs the %s role on %s", store.RolePlanner, p.Name))
+		return
+	}
+	var body struct {
+		Variables map[string]string `json:"variables"`
+	}
+	if kind == store.KindPlan {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAPIBody))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			apiError(w, http.StatusBadRequest, "the body is JSON, such as {\"variables\": {\"app_version\": \"1.4.2\"}}, or empty: "+err.Error())
+			return
+		}
+	}
+	var runID int64
+	detail := ""
+	if kind == store.KindPlan {
+		runID, err = s.Runner.StartPlan(r.Context(), p, se.user.ID, body.Variables)
+		if env, _ := run.PlanVarEnv(p, body.Variables); len(env) > 0 {
+			detail = fmt.Sprintf(" with %q", env)
+		}
+	} else {
+		runID, err = s.Runner.StartDrift(r.Context(), p, se.user.ID)
+	}
+	if errors.Is(err, run.ErrPlanVar) {
+		apiError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		s.Log.Printf("api: %v", err)
+		apiError(w, http.StatusInternalServerError, "the run couldn't be started")
+		return
+	}
+	action := map[string]string{store.KindPlan: "plan", store.KindDrift: "drift check"}[kind]
+	if se.api.ID != 0 {
+		detail += fmt.Sprintf(", by API token %q", se.api.Name)
+	}
+	s.audit(r.Context(), se.user, p, action, fmt.Sprintf("run %d%s", runID, detail))
+	link := fmt.Sprintf("/runs/%d", runID)
+	if s.Runner.PublicURL != "" {
+		link = strings.TrimRight(s.Runner.PublicURL, "/") + link
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(map[string]any{"run_id": runID, "url": link})
 }

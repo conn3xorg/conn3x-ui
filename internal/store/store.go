@@ -234,6 +234,11 @@ var migrations = []string{
 	// 18: the variables a plan started in the browser may be given
 	// (conn3xorg/conn3x#1842).
 	`ALTER TABLE projects ADD COLUMN plan_vars TEXT NOT NULL DEFAULT '';`,
+	// 19: an API token's scope, read or run, and the one project a run
+	// token may start runs on (conn3xorg/conn3x#1843). Every token made
+	// before this stays read.
+	`ALTER TABLE api_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'read' CHECK (scope IN ('read', 'run'));
+	ALTER TABLE api_tokens ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE;`,
 }
 
 // Store is the database.

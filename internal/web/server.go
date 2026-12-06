@@ -67,6 +67,8 @@ type session struct {
 	token string
 	user  store.User
 	csrf  string
+	// api is the API token the request signed in with, if it did.
+	api store.APIToken
 }
 
 // page is what every template gets.
@@ -127,6 +129,8 @@ func New(st *store.Store, rn *run.Runner) *Server {
 	s.mux.HandleFunc("GET /api/v1/hosts", s.apiHosts)
 	s.mux.HandleFunc("GET /api/v1/hosts/{host}/changes", s.apiHostChanges)
 	s.mux.HandleFunc("GET /api/v1/steps", s.apiSteps)
+	s.mux.HandleFunc("POST /api/v1/projects/{id}/plan", s.apiPlan)
+	s.mux.HandleFunc("POST /api/v1/projects/{id}/drift", s.apiDrift)
 	return s
 }
 
@@ -154,14 +158,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.mux.ServeHTTP(w, r)
 		return
 	}
-	// A script reads the API with a token instead of a session. It has no
-	// CSRF token, so it can only read.
+	// A script uses the API with a token instead of a session. This path
+	// never reads the session cookie, so it needs no CSRF token: a browser
+	// can't add an Authorization header to a request another site makes.
+	// A read token can only GET; a run token can also POST, to the two
+	// routes that start a plan or a drift check.
 	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && strings.HasPrefix(r.URL.Path, "/api/") {
-		if r.Method != http.MethodGet {
-			apiError(w, http.StatusMethodNotAllowed, "an API token can only read")
-			return
-		}
-		u, err := s.Store.TokenUser(r.Context(), strings.TrimSpace(tok))
+		u, t, err := s.Store.TokenUser(r.Context(), strings.TrimSpace(tok))
 		if err != nil {
 			if !errors.Is(err, store.ErrNotFound) {
 				s.Log.Printf("api token: %v", err)
@@ -169,7 +172,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			apiError(w, http.StatusUnauthorized, "that token is unknown, expired or revoked")
 			return
 		}
-		s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey, session{user: u})))
+		if r.Method != http.MethodGet && t.Scope != store.ScopeRun {
+			apiError(w, http.StatusMethodNotAllowed, "an API token can only read unless it was made with the run scope")
+			return
+		}
+		s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey, session{user: u, api: t})))
 		return
 	}
 	sess, err := s.session(r)

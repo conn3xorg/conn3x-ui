@@ -160,6 +160,9 @@ type accountData struct {
 	Message  string
 	NewToken string
 	Tokens   []store.APIToken
+	// Projects are those a run token may be bound to: the ones the user
+	// may plan on.
+	Projects []store.Project
 }
 
 func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, status int, d accountData, errMsg string) {
@@ -168,28 +171,61 @@ func (s *Server) accountPage(w http.ResponseWriter, r *http.Request, status int,
 		s.fail(w, err)
 		return
 	}
+	ps, err := s.visibleProjects(r)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	for _, p := range ps {
+		if role, err := s.role(r, p.ID); err == nil && store.RoleAtLeast(role, store.RolePlanner) {
+			d.Projects = append(d.Projects, p)
+		}
+	}
 	s.render(w, r, "account", status, d, errMsg)
 }
 
-// createToken makes an API token for the signed-in user. It reads the API
-// as they would, with their roles.
+// createToken makes an API token for the signed-in user. It acts as they
+// would, with their roles at the time it's used. A read token only reads;
+// a run token can also start plans and drift checks, on one project if
+// it's bound to one.
 func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.PostFormValue("name"))
 	days, err := strconv.Atoi(r.PostFormValue("days"))
+	scope := cmp.Or(r.PostFormValue("scope"), store.ScopeRead)
+	pid, perr := strconv.ParseInt(cmp.Or(r.PostFormValue("project"), "0"), 10, 64)
+	var p store.Project
 	var tok string
 	switch {
 	case name == "" || len(name) > 64:
 		err = errors.New("a token's name is 1 to 64 characters")
 	case err != nil || days < 1 || days > 365:
 		err = errors.New("a token lasts 1 to 365 days")
-	default:
-		tok, err = s.Store.CreateAPIToken(r.Context(), sess(r).user.ID, name, days)
+	case scope != store.ScopeRead && scope != store.ScopeRun:
+		err = errors.New("a token's scope is read or run")
+	case perr != nil || (pid != 0 && scope != store.ScopeRun):
+		err = errors.New("only a run token is bound to a project")
+	}
+	if err == nil && pid != 0 {
+		var role string
+		if p, err = s.Store.Project(r.Context(), pid); err == nil {
+			role, err = s.role(r, pid)
+		}
+		if errors.Is(err, store.ErrNotFound) || (err == nil && !store.RoleAtLeast(role, store.RolePlanner)) {
+			err = errors.New("a run token can only be bound to a project you may plan on")
+		}
+	}
+	if err == nil {
+		tok, err = s.Store.CreateAPIToken(r.Context(), sess(r).user.ID, name, days, scope, pid)
 	}
 	if err != nil {
 		s.accountPage(w, r, http.StatusBadRequest, accountData{}, err.Error())
 		return
 	}
-	s.audit(r.Context(), sess(r).user, store.Project{}, "api token create", fmt.Sprintf("%s, %d days", name, days))
+	detail := fmt.Sprintf("%s, %d days, %s", name, days, scope)
+	if pid != 0 {
+		detail += " on " + p.Name
+	}
+	s.audit(r.Context(), sess(r).user, p, "api token create", detail)
 	s.accountPage(w, r, http.StatusOK, accountData{NewToken: tok}, "")
 }
 

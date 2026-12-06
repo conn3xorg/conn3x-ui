@@ -330,11 +330,26 @@ curl -H "$H" 'https://conn3x.example.com/api/v1/hosts/db3/changes?since=2026-11-
 curl -H "$H" 'https://conn3x.example.com/api/v1/steps?circuit=hardening&outcome=failed'
 ```
 
-A token reads `/api/` and nothing else, and only with GET. It has your roles, so when they change, so does what it sees. Disable a user and their tokens stop working with their sign-in. A new password, whether an admin resets it or the user changes it, revokes all their tokens too, so resetting a taken-over account closes every way in. For an OIDC user, a token keeps working after they're removed at the identity provider, until it expires or you disable them here: the UI only asks the provider at sign-in. The UI keeps only each token's SHA-256 hash, and the Account page shows when each was last used. Tokens start `c3ui_`, so a secret scanner can spot one in a commit. Making and revoking one go in the audit log.
+A token works on `/api/` and nothing else. It has your roles, so when they change, so does what it sees. Disable a user and their tokens stop working with their sign-in. A new password, whether an admin resets it or the user changes it, revokes all their tokens too, so resetting a taken-over account closes every way in. For an OIDC user, a token keeps working after they're removed at the identity provider, until it expires or you disable them here: the UI only asks the provider at sign-in. The UI keeps only each token's SHA-256 hash, and the Account page shows when each was last used. Tokens start `c3ui_`, so a secret scanner can spot one in a commit. Making and revoking one go in the audit log.
 
 A `fact=name:value` matches a fact's value, or one key of a map, which is how `packages:openssl` finds a package. Results come newest first, at most 1,000 at a time, with `"truncated": true` when there are more. Step results are kept for 90 days, `-fleet-retention` to change it; the latest facts per host are kept for good.
 
 The facts are what the circuits read: for a package list, the project's circuit needs a `data "conn3x_packages"` with `for_each` over its hosts.
+
+### Starting runs from CI
+
+A pipeline that merges to main can start a plan and link to it, and a release script can check for drift after a deploy. Make the token with the **run** scope. A **read** token, the default and what every token made before this was, gets 405 on any `POST`.
+
+```sh
+# A plan, with values for the variables the project's plans may take
+curl -X POST -H "$H" -d '{"variables": {"app_version": "1.4.2"}}' https://conn3x.example.com/api/v1/projects/3/plan
+# A drift check, which only looks
+curl -X POST -H "$H" https://conn3x.example.com/api/v1/projects/3/drift
+```
+
+Each answers `201` with `{"run_id": 42, "url": "/runs/42"}`, a full URL when the UI has `-public-url`. The body is optional; `variables` are held to the project's list exactly as the plan form's are, so a name not on it, or a value with a newline, is a `400` and starts nothing.
+
+A run token acts as you, with your role on each project when it's used: it starts a plan or a drift check only where you're a planner or above, so a viewer's token can't, and if your role is taken away or your account disabled, so is the token's. Pick a project under **Run on** and the token starts runs there and nowhere else, even where you're a planner; that's the safer choice for a pipeline that only deploys one thing. It still reads the API as you. There's no route that applies: a plan a token starts waits for someone with the right role to approve it here, as any plan does. The audit log has who made each token and with what scope, and each run a token starts, naming the token and the user it acts for.
 
 ## Trust model
 
@@ -352,6 +367,7 @@ Either way:
 
 - **Only a site admin can change what a run executes:** a project's Git URL, its Conn3x binary, its environment variables and the variables a plan may take. A project admin can't, and the form shows them read-only.
 - **A planner's values can only ever be `TF_VAR_<listed name>`.** The list is a site admin's; the run gets nothing else from the Plan form, so a planner can't set `PATH`, `LD_PRELOAD` or a `TF_` setting this way. A variable is only an input to the configuration, which the repository decides how to use. If yours puts one into a command, such as a `local-exec`, give it a `validation` block that allows only what the command expects.
+- **An API token is read-only unless it's made with the run scope**, and then it can only start plans and drift checks, as the person who made it, where they're a planner now. It can't apply, change a project or reach anything outside `/api/`. Bind it to one project to limit what a leaked one can start. Requests with a token never read the session cookie, which is why they need no CSRF token; a request with a session cookie and no token needs one, as every form does.
 - **Only a site admin can add or delete an event rule.** A rule lets whoever holds its secret start runs of its project, and correct or converge with nobody approving. `/hooks/` is the one path that takes no session, so put the UI behind TLS before you give a rule's URL to anything.
 - **No credential can be named for a variable that changes how a run's programs start**, such as `PATH`, `LD_PRELOAD`, `GIT_SSH_COMMAND` or anything starting `TF_` or `CONN3X_`. They're refused when a credential is saved and again when a run starts.
 - **A run can still read what the system lets anyone read**, such as `/etc`, and use the network as this server can. Keep cloud metadata endpoints and internal services behind their own auth, as for any CI runner.
