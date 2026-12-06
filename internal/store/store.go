@@ -243,6 +243,10 @@ var migrations = []string{
 	// (conn3xorg/conn3x#1850). Every rule made before this stays
 	// Alertmanager.
 	`ALTER TABLE event_rules ADD COLUMN payload TEXT NOT NULL DEFAULT 'alertmanager' CHECK (payload IN ('alertmanager', 'json'));`,
+	// 21: /metrics counts every run by project, kind and status, with how
+	// long each took, from this index alone rather than every run's row,
+	// which carries its event body (conn3xorg/conn3x#1889).
+	`CREATE INDEX runs_counts ON runs(project_id, kind, status, started_at, finished_at);`,
 }
 
 // Store is the database.

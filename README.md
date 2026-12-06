@@ -410,6 +410,7 @@ Either way:
 - **Only a site admin can change what a run executes:** a project's Git URL, its Conn3x binary, its environment variables and the variables a plan may take. A project admin can't, and the form shows them read-only.
 - **A planner's values can only ever be `TF_VAR_<listed name>`.** The list is a site admin's; the run gets nothing else from the Plan form, so a planner can't set `PATH`, `LD_PRELOAD` or a `TF_` setting this way. A variable is only an input to the configuration, which the repository decides how to use. If yours puts one into a command, such as a `local-exec`, give it a `validation` block that allows only what the command expects.
 - **An API token is read-only unless it's made with the run scope**, and then it can only start plans and drift checks, as the person who made it, where they're a planner now. It can't apply, change a project or reach anything outside `/api/`. Bind it to one project to limit what a leaked one can start. Requests with a token never read the session cookie, which is why they need no CSRF token; a request with a session cookie and no token needs one, as every form does.
+- **`/metrics` is off unless the UI starts with `-metrics`**, and then only a site admin's API token reads it, since it names every project. `/healthz` takes no sign-in and only ever says `ok` or that it's unavailable.
 - **Only a site admin can add or delete an event rule.** A rule lets whoever holds its secret start runs of its project, and correct or converge with nobody approving. `/hooks/` is the one path that takes no session, so put the UI behind TLS before you give a rule's URL to anything.
 - **No credential can be named for a variable that changes how a run's programs start**, such as `PATH`, `LD_PRELOAD`, `GIT_SSH_COMMAND` or anything starting `TF_` or `CONN3X_`. They're refused when a credential is saved and again when a run starts.
 - **A run can still read what the system lets anyone read**, such as `/etc`, and use the network as this server can. Keep cloud metadata endpoints and internal services behind their own auth, as for any CI runner.
@@ -545,6 +546,58 @@ Who did what, and when. **Audit**, for site admins, lists it newest first, 50 to
 No password or credential value is ever in it. An entry keeps the user's and project's names as they were, so it still reads right after either is gone. The table is append-only: the database refuses to change or delete an entry.
 
 To keep it somewhere else, such as a SIEM, download it from the page: **JSON lines** or **CSV**, every entry the filters match, oldest first. `GET /audit/export?format=jsonl&after=ID` returns only what's newer than entry `ID`, so a job can pull what's new each night. In the CSV, a cell that starts with `=`, `+`, `-` or `@` gets a `'` in front, so a spreadsheet doesn't run a name or detail as a formula.
+
+## Monitoring
+
+You'll want to know when drift checks start failing or the run queue backs up before somebody opens the page and notices. Two endpoints help.
+
+**`GET /healthz`** answers `200 ok` while the UI can query its database, and `503` when it can't. It takes no sign-in and says nothing else, no version and no error, so point a load balancer or an uptime check at it.
+
+**`GET /metrics`** serves Prometheus metrics. It's off until you start the UI with `-metrics`; until then it's a `404`. The metrics name every project, so only a site admin's API token reads them: make one on your **Account** page, read scope is enough, and send it as a bearer token. Any other user's token gets `403`, no token or a revoked one `401`, and a signed-in browser gets nothing, since this path never reads the session cookie. If the admin who made the token stops being one, the token stops working here.
+
+```yaml
+scrape_configs:
+  - job_name: conn3x-ui
+    scheme: https
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/conn3x-ui-token
+    static_configs:
+      - targets: ["conn3x.example.com"]
+```
+
+| Metric | Type | What it is |
+|---|---|---|
+| `conn3x_ui_runs_total{project,kind,result}` | counter | Finished runs. `kind` is `plan`, `apply` or `drift`; `result` is `success`, `failed` or `cancelled`. |
+| `conn3x_ui_run_duration_seconds_sum`, `_count{project,kind}` | summary | Time finished runs took, start to finish, in whole seconds. |
+| `conn3x_ui_runs_queued`, `conn3x_ui_runs_running` | gauge | Runs waiting to start, and running now. |
+| `conn3x_ui_drift_hosts{project}` | gauge | Hosts the project's latest finished drift check found drifted. Absent until it has one. |
+| `conn3x_ui_approvals_waiting{project}` | gauge | `1` when the project's newest plan would change a host and waits for an approver. |
+| `conn3x_ui_event_requests_total{project,rule,result}` | counter | Requests to event rules since the UI started: `started`, `folded`, `no_match`, `refused` or `error`. A request for a rule that doesn't exist counts with an empty `project` and `rule`. |
+| `conn3x_ui_build_info{version}` | gauge | Always `1`. |
+
+Everything but the event requests is read from the database at each scrape, so the numbers are the history page's, and they survive a restart. The event request counts live in memory and start again at zero. Deleting a project takes its runs and so its series with it.
+
+Two alerts to start from:
+
+```yaml
+groups:
+  - name: conn3x-ui
+    rules:
+      - alert: Conn3xDriftFound
+        expr: conn3x_ui_drift_hosts > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.project }}: {{ $value }} hosts drifted at the last check"
+      - alert: Conn3xRunsFailing
+        expr: increase(conn3x_ui_runs_total{result="failed"}[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.project }}: {{ $labels.kind }} runs failed in the last hour"
+```
 
 ## Not here yet
 

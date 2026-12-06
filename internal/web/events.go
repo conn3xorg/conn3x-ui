@@ -341,6 +341,11 @@ func hookReply(w http.ResponseWriter, status int, v map[string]any) {
 // signed, new, matches and isn't inside the rule's debounce. It needs no
 // session: the rule's secret is the sign-in.
 func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
+	// counted is the rule the request is counted under, once it's known to
+	// exist, and result how it ended.
+	var counted int64
+	result := "refused"
+	defer func() { s.events.add(counted, result) }()
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, hookMaxBody))
 	if err != nil {
 		hookReply(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "the event is over 1 MiB"})
@@ -353,6 +358,7 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 	}
 	signed, ok := false, false
 	if err == nil {
+		counted = rule.ID
 		signed, ok = hookAuthorized(r, body, secret, time.Now())
 		clear(secret)
 	}
@@ -370,6 +376,7 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 	if signed {
 		fresh, err := s.Store.SeeDelivery(r.Context(), rule.ID, r.Header.Get("X-Conn3x-Delivery"))
 		if err != nil {
+			result = "error"
 			s.fail(w, err)
 			return
 		}
@@ -380,6 +387,7 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 	}
 	alerts, matched := matchingAlerts(rule, body)
 	if !matched {
+		result = "no_match"
 		hookReply(w, http.StatusAccepted, map[string]any{"result": "no match"})
 		return
 	}
@@ -390,13 +398,16 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 	}
 	started, err := s.Store.ClaimEventRun(r.Context(), rule.ID)
 	if err != nil {
+		result = "error"
 		s.fail(w, err)
 		return
 	}
 	if !started {
+		result = "folded"
 		hookReply(w, http.StatusAccepted, map[string]any{"result": "folded", "detail": fmt.Sprintf("this rule started a run less than %d minutes ago", rule.DebounceMinutes)})
 		return
 	}
+	result = "error"
 	p, err := s.Store.Project(r.Context(), rule.ProjectID)
 	if err != nil {
 		s.fail(w, err)
@@ -407,6 +418,7 @@ func (s *Server) hook(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
+	result = "started"
 	detail := fmt.Sprintf("drift check %d, mode %s", runID, rule.Mode)
 	if in.Limit != "" {
 		detail += ", limited to " + in.Limit

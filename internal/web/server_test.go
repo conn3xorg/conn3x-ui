@@ -374,6 +374,7 @@ type env struct {
 	runner *run.Runner
 	data   string
 	*client
+	srv *Server
 }
 
 func setup(t *testing.T) env {
@@ -390,9 +391,10 @@ func setup(t *testing.T) env {
 	ctx, cancel := context.WithCancel(context.Background())
 	runner := run.New(ctx, st, data)
 	t.Cleanup(func() { cancel(); runner.Wait() })
-	srv := httptest.NewServer(New(st, runner))
+	h := New(st, runner)
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return env{st, runner, data, newClient(t, srv.URL)}
+	return env{st, runner, data, newClient(t, srv.URL), h}
 }
 
 func TestPlanFromBrowser(t *testing.T) {

@@ -56,7 +56,7 @@ func main() {
 		return
 	}
 	if len(os.Args) < 2 || os.Args[1] != "serve" {
-		fmt.Fprintln(os.Stderr, "usage: conn3x-ui serve [-listen ADDR] [-data DIR] [-key-file FILE | -key-command CMD] [-public-url URL] [-smtp-addr HOST:PORT -smtp-from ADDR ...] [-oidc-issuer URL -oidc-client-id ID -oidc-redirect-url URL ...] [-github-client-id ID -github-org ORG -github-redirect-url URL ...]\n       conn3x-ui rotate-key [-data DIR] (-old-key-file FILE | -old-key-command CMD) (-new-key-file FILE | -new-key-command CMD)\n       conn3x-ui version")
+		fmt.Fprintln(os.Stderr, "usage: conn3x-ui serve [-listen ADDR] [-data DIR] [-key-file FILE | -key-command CMD] [-public-url URL] [-smtp-addr HOST:PORT -smtp-from ADDR ...] [-oidc-issuer URL -oidc-client-id ID -oidc-redirect-url URL ...] [-github-client-id ID -github-org ORG -github-redirect-url URL ...] [-metrics]\n       conn3x-ui rotate-key [-data DIR] (-old-key-file FILE | -old-key-command CMD) (-new-key-file FILE | -new-key-command CMD)\n       conn3x-ui version")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
@@ -90,6 +90,7 @@ func main() {
 	fs.StringVar(&mc.from, "smtp-from", "", "address drift emails come from")
 	fs.StringVar(&mc.user, "smtp-user", "", "user to sign in to the SMTP server as")
 	fs.StringVar(&mc.passwordFile, "smtp-password-file", "", "file with the SMTP password; or set "+smtpPasswordEnv)
+	metrics := fs.Bool("metrics", false, "serve Prometheus metrics at /metrics, to a bearer token a site admin made; they name every project")
 	sandboxMode := fs.String("sandbox", "auto", "run conn3x away from the UI's data and other runs, with Linux Landlock: on, off, or auto to when the kernel has it")
 	fs.Parse(os.Args[2:])
 	mailer, err := mc.mailer()
@@ -100,7 +101,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := serve(*listen, *data, key, *publicURL, oc, gc, mailer, *retention, sandboxed); err != nil {
+	if err := serve(*listen, *data, key, *publicURL, oc, gc, mailer, *retention, sandboxed, *metrics); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -354,7 +355,7 @@ func (mc mailConfig) mailer() (*mail.Mailer, error) {
 	return &mail.Mailer{Addr: mc.addr, From: from[0], User: mc.user, Password: pw}, nil
 }
 
-func serve(listen, data string, keySrc keySource, publicURL string, oc oidcConfig, gc githubConfig, mailer *mail.Mailer, retention time.Duration, sandboxed bool) error {
+func serve(listen, data string, keySrc keySource, publicURL string, oc oidcConfig, gc githubConfig, mailer *mail.Mailer, retention time.Duration, sandboxed, metrics bool) error {
 	if publicURL != "" {
 		if u, err := url.Parse(publicURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("-public-url must be an http or https URL, such as https://conn3x.example.com")
@@ -439,6 +440,7 @@ func serve(listen, data string, keySrc keySource, publicURL string, oc oidcConfi
 	go func() { runner.Schedule(ctx); close(scheduled) }()
 	h := web.New(st, runner)
 	h.OIDC, h.GitHub, h.PasswordOff = o, g, oc.noPassword
+	h.Metrics, h.Version = metrics, version
 	srv := &http.Server{Addr: listen, Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

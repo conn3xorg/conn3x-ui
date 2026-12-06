@@ -52,11 +52,17 @@ type Server struct {
 	GitHub *GitHub
 	// PasswordOff turns off sign-in with a password, leaving OIDC.
 	PasswordOff bool
-	pages       map[string]*template.Template
-	mux         *http.ServeMux
+	// Metrics turns on /metrics, for a site admin's API token.
+	Metrics bool
+	// Version is the release, for conn3x_ui_build_info.
+	Version string
+	pages   map[string]*template.Template
+	mux     *http.ServeMux
 	// cop rejects cross-site POSTs by their Sec-Fetch-Site and Origin
 	// headers, a second guard beside the CSRF tokens.
 	cop http.CrossOriginProtection
+	// events counts event requests for /metrics.
+	events eventCounts
 }
 
 type ctxKey int
@@ -131,6 +137,8 @@ func New(st *store.Store, rn *run.Runner) *Server {
 	s.mux.HandleFunc("GET /api/v1/steps", s.apiSteps)
 	s.mux.HandleFunc("POST /api/v1/projects/{id}/plan", s.apiPlan)
 	s.mux.HandleFunc("POST /api/v1/projects/{id}/drift", s.apiDrift)
+	s.mux.HandleFunc("GET /healthz", s.healthz)
+	s.mux.HandleFunc("GET /metrics", s.metrics)
 	return s
 }
 
@@ -145,8 +153,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
-	// An event signs in with its rule's secret, not a session.
-	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/hooks/") {
+	// An event signs in with its rule's secret, not a session; /healthz
+	// takes nothing, and /metrics only a bearer token, never the cookie.
+	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/hooks/") || r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
 		s.mux.ServeHTTP(w, r)
 		return
 	}
