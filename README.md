@@ -393,6 +393,18 @@ Each answers `201` with `{"run_id": 42, "url": "/runs/42"}`, a full URL when the
 
 A run token acts as you, with your role on each project when it's used: it starts a plan or a drift check only where you're a planner or above, so a viewer's token can't, and if your role is taken away or your account disabled, so is the token's. Pick a project under **Run on** and the token starts runs there and nowhere else, even where you're a planner; that's the safer choice for a pipeline that only deploys one thing. It still reads the API as you. There's no route that applies: a plan a token starts waits for someone with the right role to approve it here, as any plan does. The audit log has who made each token and with what scope, and each run a token starts, naming the token and the user it acts for.
 
+### Polling a run from CI
+
+Use the `run_id` returned when you start a plan or drift check. A **read** or **run** token can poll a run wherever its creator can view the project. A run that doesn't exist or isn't visible returns 404.
+
+```sh
+# In a bounded CI polling loop, check whether the stored run has finished.
+curl -fsS -H "$H" "https://conn3x.example.com/api/v1/runs/$RUN_ID" |
+  jq '{status, outcome, changes, started_at, finished_at, url}'
+```
+
+The run page and API use the same statuses: `queued`, `running`, `succeeded`, `failed`, and `cancelled`. A finished drift check can also have an `outcome` of `drift` or `clean`. A successful plan isn't an approval or an apply. Timestamps are null until set. `changes` is absent while the run is queued or running, or when it finished without a summary. An explicit `{"add":0,"change":0,"destroy":0,"import":0}` means a summary was recorded with those counts.
+
 ## Trust model
 
 Every run executes a project's circuit on this server. A circuit can run commands on the machine that plans it, for example through an `external` data source, so what those commands can reach matters.

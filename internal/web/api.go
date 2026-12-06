@@ -86,6 +86,59 @@ func (s *Server) apiResults(w http.ResponseWriter, r *http.Request, f store.Resu
 	apiJSON(w, map[string]any{"results": results, "truncated": len(results) == apiLimit})
 }
 
+// apiRunStatus returns the run page's state and summary, without its output.
+func (s *Server) apiRunStatus(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rn, err := s.Store.Run(ctx, id(r))
+	if err == nil {
+		var role string
+		role, err = s.role(r, rn.ProjectID)
+		if err == nil && !store.RoleAtLeast(role, store.RoleViewer) {
+			err = store.ErrNotFound
+		}
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		apiError(w, http.StatusNotFound, "no such run")
+		return
+	}
+	if err != nil {
+		s.Log.Printf("api: %v", err)
+		apiError(w, http.StatusInternalServerError, "the run couldn't be read")
+		return
+	}
+
+	out := map[string]any{
+		"status": rn.Status, "started_at": nil, "finished_at": nil, "url": s.runURL(rn.ID),
+	}
+	if rn.StartedAt.Valid {
+		out["started_at"] = rn.StartedAt.String
+	}
+	if rn.FinishedAt.Valid {
+		out["finished_at"] = rn.FinishedAt.String
+	}
+	if rn.Outcome != "" {
+		out["outcome"] = rn.Outcome
+	}
+	if rn.Finished() {
+		lines, _, err := s.Store.Events(ctx, rn.ID)
+		if err != nil {
+			s.Log.Printf("api: %v", err)
+			apiError(w, http.StatusInternalServerError, "the run couldn't be read")
+			return
+		}
+		if summary := run.Group(lines).Summary; summary != nil {
+			out["changes"] = map[string]int{
+				"add": summary.Add, "change": summary.Change, "destroy": summary.Remove, "import": summary.Import,
+			}
+		}
+	}
+	apiJSON(w, out)
+}
+
+func (s *Server) runURL(runID int64) string {
+	return strings.TrimRight(s.Runner.PublicURL, "/") + fmt.Sprintf("/runs/%d", runID)
+}
+
 // maxAPIBody is the largest body a request to start a run may send.
 const maxAPIBody = 64 << 10
 
@@ -161,11 +214,7 @@ func (s *Server) apiStart(w http.ResponseWriter, r *http.Request, kind string) {
 		detail += fmt.Sprintf(", by API token %q", se.api.Name)
 	}
 	s.audit(r.Context(), se.user, p, action, fmt.Sprintf("run %d%s", runID, detail))
-	link := fmt.Sprintf("/runs/%d", runID)
-	if s.Runner.PublicURL != "" {
-		link = strings.TrimRight(s.Runner.PublicURL, "/") + link
-	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]any{"run_id": runID, "url": link})
+	json.NewEncoder(w).Encode(map[string]any{"run_id": runID, "url": s.runURL(runID)})
 }

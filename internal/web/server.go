@@ -135,6 +135,7 @@ func New(st *store.Store, rn *run.Runner) *Server {
 	s.mux.HandleFunc("GET /api/v1/hosts", s.apiHosts)
 	s.mux.HandleFunc("GET /api/v1/hosts/{host}/changes", s.apiHostChanges)
 	s.mux.HandleFunc("GET /api/v1/steps", s.apiSteps)
+	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.apiRunStatus)
 	s.mux.HandleFunc("POST /api/v1/projects/{id}/plan", s.apiPlan)
 	s.mux.HandleFunc("POST /api/v1/projects/{id}/drift", s.apiDrift)
 	s.mux.HandleFunc("GET /healthz", s.healthz)

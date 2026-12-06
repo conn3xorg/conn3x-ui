@@ -316,3 +316,92 @@ func TestRunTokens(t *testing.T) {
 		}
 	}
 }
+
+func TestAPIRunStatus(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	ctx := context.Background()
+	path := e.createProject(t, "polling", "https://example.invalid/repo", "", "", "")
+	projectID, err := strconv.ParseInt(strings.TrimPrefix(path, "/projects/"), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.user(t, "reader", path, store.RoleViewer)
+
+	makeToken := func(userID int64, scope string) string {
+		t.Helper()
+		tok, err := e.st.CreateAPIToken(ctx, userID, "poll", 1, scope, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	runID, err := e.st.CreateRun(ctx, projectID, store.KindPlan, 1)
+	check(err)
+	runPath := "/runs/" + strconv.FormatInt(runID, 10)
+	readTok, runTok := makeToken(2, store.ScopeRead), makeToken(1, store.ScopeRun)
+	get := func(path, token string) (int, map[string]any) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, e.base+"/api/v1"+path, nil)
+		check(err)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		check(err)
+		defer resp.Body.Close()
+		var out map[string]any
+		check(json.NewDecoder(resp.Body).Decode(&out))
+		return resp.StatusCode, out
+	}
+	readState := func(token, status string) map[string]any {
+		t.Helper()
+		code, out := get(runPath, token)
+		if code != http.StatusOK || out["status"] != status || out["url"] != runPath {
+			t.Fatalf("status response %d %+v, want %s %s", code, out, status, runPath)
+		}
+		return out
+	}
+
+	out := readState(runTok, store.StatusQueued)
+	if _, found := out["changes"]; found || out["started_at"] != nil || out["finished_at"] != nil {
+		t.Fatalf("queued run has a result or timestamps: %+v", out)
+	}
+	check(e.st.StartRun(ctx, runID))
+	_, err = e.st.AppendEvent(ctx, runID, []byte(`{"type":"change_summary","changes":{"add":2,"change":1,"remove":3,"operation":"plan"}}`))
+	check(err)
+	out = readState(readTok, store.StatusRunning)
+	if _, found := out["changes"]; found || out["started_at"] == nil || out["finished_at"] != nil {
+		t.Fatalf("running run has an unexpected result or timestamps: %+v", out)
+	}
+
+	check(e.st.FinishRun(ctx, runID, store.StatusSucceeded, ""))
+	for _, tok := range []string{runTok, readTok} {
+		out = readState(tok, store.StatusSucceeded)
+		change, _ := out["changes"].(map[string]any)
+		if change["add"] != float64(2) || change["change"] != float64(1) || change["destroy"] != float64(3) || change["import"] != float64(0) || out["finished_at"] == nil {
+			t.Fatalf("completed run has unexpected result: %+v", out)
+		}
+	}
+
+	_, err = e.st.AppendEvent(ctx, runID, []byte(`{"type":"change_summary","changes":{"add":0,"change":0,"remove":0,"operation":"plan"}}`))
+	check(err)
+	out = readState(readTok, store.StatusSucceeded)
+	change, _ := out["changes"].(map[string]any)
+	for _, key := range []string{"add", "change", "destroy", "import"} {
+		if change[key] != float64(0) {
+			t.Fatalf("explicit empty summary not reported: %+v", out)
+		}
+	}
+
+	check(e.st.SetRole(ctx, projectID, 2, ""))
+	code, hidden := get(runPath, readTok)
+	missingCode, missing := get("/runs/99999", readTok)
+	if code != http.StatusNotFound || missingCode != http.StatusNotFound || hidden["error"] != "no such run" || missing["error"] != hidden["error"] {
+		t.Fatalf("hidden (%d, %+v) and missing (%d, %+v) did not match", code, hidden, missingCode, missing)
+	}
+}
