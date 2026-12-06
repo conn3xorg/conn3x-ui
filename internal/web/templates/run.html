@@ -2,6 +2,7 @@
 {{define "content"}}
 <h1>{{if eq .Data.Run.Kind "apply"}}Apply{{else if eq .Data.Run.Kind "drift"}}Drift check{{else}}Plan{{end}} {{.Data.Run.ID}} · <a href="/projects/{{.Data.Project.ID}}">{{.Data.Project.Name}}</a></h1>
 {{template "status" .}}
+{{with .Data.Vars}}<p>Variables:{{range .}} <code>{{.}}</code>{{end}}</p>{{end}}
 {{with .Data.Event}}<details><summary>The event that started it</summary><pre>{{.}}</pre></details>{{end}}
 <h2>Output</h2>
 <pre id="log">{{range .Data.Lines}}{{lineText .}}

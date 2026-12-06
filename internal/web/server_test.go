@@ -60,7 +60,8 @@ func waitForInterrupt(ch chan os.Signal) {
 // credentials it was given and fails with one in its error. An apply writes its stream
 // to -json-into and a report to -report, as a real one does. A plan
 // -refresh-only finds nothing, except in "drift", where web1 drifted and,
-// with -detailed-exitcode, it exits 2.
+// with -detailed-exitcode, it exits 2. A plan prints TF_VAR_app_version
+// when it has one.
 func TestMain(m *testing.M) {
 	mode := os.Getenv("CONN3X_FAKE")
 	if mode == "" {
@@ -133,6 +134,10 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, "token "+os.Getenv("API_TOKEN"))
 			fmt.Printf(`{"@level":"error","@message":"Error: bad token","type":"diagnostic","diagnostic":{"severity":"error","summary":"bad token %s","detail":""}}`+"\n", os.Getenv("API_TOKEN"))
 			os.Exit(1)
+		}
+		if v, ok := os.LookupEnv("TF_VAR_app_version"); ok {
+			line, _ := json.Marshal(map[string]string{"type": "conn3x_fake", "@message": "var app_version=" + v})
+			fmt.Println(string(line))
 		}
 		fmt.Println(changeLine("web2", "build", "create"))
 		fmt.Println(changeLine("web1", "build", "update"))

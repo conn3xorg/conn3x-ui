@@ -231,6 +231,9 @@ var migrations = []string{
 	// first, sorted them on every view (conn3xorg/conn3x#1769).
 	`CREATE INDEX step_results_outcome ON step_results(outcome, id);
 	CREATE INDEX step_results_host_id ON step_results(host, id);`,
+	// 18: the variables a plan started in the browser may be given
+	// (conn3xorg/conn3x#1842).
+	`ALTER TABLE projects ADD COLUMN plan_vars TEXT NOT NULL DEFAULT '';`,
 }
 
 // Store is the database.
@@ -324,8 +327,12 @@ type Project struct {
 	// NotifyEmail is the comma-separated addresses that get an email
 	// whenever the webhook would get a POST.
 	NotifyEmail string
-	CreatedAt   string
-	UpdatedAt   string
+	// PlanVars is the variable names, one per line, that a plan started in
+	// the browser may be given values for, each as TF_VAR_<name>. Only a
+	// site admin sets it.
+	PlanVars  string
+	CreatedAt string
+	UpdatedAt string
 }
 
 // WebhookHost is the webhook URL's host, all a page shows of it.
@@ -347,11 +354,11 @@ func (p Project) EnvList() []string {
 	return out
 }
 
-const projectCols = "id, name, git_url, git_ref, path, conn3x_path, env, schedule, webhook_url, self_apply, schedule_mode, max_changes, schedule_runs_handlers, splay_minutes, notify_email, created_at, updated_at"
+const projectCols = "id, name, git_url, git_ref, path, conn3x_path, env, schedule, webhook_url, self_apply, schedule_mode, max_changes, schedule_runs_handlers, splay_minutes, notify_email, plan_vars, created_at, updated_at"
 
 func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 	var p Project
-	err := row.Scan(&p.ID, &p.Name, &p.GitURL, &p.GitRef, &p.Path, &p.Conn3xPath, &p.Env, &p.Schedule, &p.WebhookURL, &p.SelfApply, &p.ScheduleMode, &p.MaxChanges, &p.ScheduleRunsHandlers, &p.SplayMinutes, &p.NotifyEmail, &p.CreatedAt, &p.UpdatedAt)
+	err := row.Scan(&p.ID, &p.Name, &p.GitURL, &p.GitRef, &p.Path, &p.Conn3xPath, &p.Env, &p.Schedule, &p.WebhookURL, &p.SelfApply, &p.ScheduleMode, &p.MaxChanges, &p.ScheduleRunsHandlers, &p.SplayMinutes, &p.NotifyEmail, &p.PlanVars, &p.CreatedAt, &p.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = ErrNotFound
 	}
@@ -364,8 +371,8 @@ func (s *Store) CreateProject(ctx context.Context, p Project) (int64, error) {
 	if p.ScheduleMode == "" {
 		p.ScheduleMode = ModeReport
 	}
-	res, err := s.db.ExecContext(ctx, "INSERT INTO projects ("+projectCols+") VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.ScheduleRunsHandlers, p.SplayMinutes, p.NotifyEmail, t, t)
+	res, err := s.db.ExecContext(ctx, "INSERT INTO projects ("+projectCols+") VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.ScheduleRunsHandlers, p.SplayMinutes, p.NotifyEmail, p.PlanVars, t, t)
 	if err != nil {
 		return 0, err
 	}
@@ -377,8 +384,8 @@ func (s *Store) UpdateProject(ctx context.Context, p Project) error {
 	if p.ScheduleMode == "" {
 		p.ScheduleMode = ModeReport
 	}
-	res, err := s.db.ExecContext(ctx, "UPDATE projects SET name=?, git_url=?, git_ref=?, path=?, conn3x_path=?, env=?, schedule=?, webhook_url=?, self_apply=?, schedule_mode=?, max_changes=?, schedule_runs_handlers=?, splay_minutes=?, notify_email=?, updated_at=? WHERE id=?",
-		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.ScheduleRunsHandlers, p.SplayMinutes, p.NotifyEmail, now(), p.ID)
+	res, err := s.db.ExecContext(ctx, "UPDATE projects SET name=?, git_url=?, git_ref=?, path=?, conn3x_path=?, env=?, schedule=?, webhook_url=?, self_apply=?, schedule_mode=?, max_changes=?, schedule_runs_handlers=?, splay_minutes=?, notify_email=?, plan_vars=?, updated_at=? WHERE id=?",
+		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.ScheduleRunsHandlers, p.SplayMinutes, p.NotifyEmail, p.PlanVars, now(), p.ID)
 	if err != nil {
 		return err
 	}
@@ -521,8 +528,14 @@ func scanRun(row interface{ Scan(...any) error }, extra ...any) (Run, error) {
 // CreateRun adds a queued run and returns its ID. userID 0 is the
 // schedule, not a person.
 func (s *Store) CreateRun(ctx context.Context, projectID int64, kind string, userID int64) (int64, error) {
-	res, err := s.db.ExecContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, by_schedule) VALUES (?, ?, ?, ?, ?, ?)",
-		projectID, kind, StatusQueued, sql.NullInt64{Int64: userID, Valid: userID != 0}, now(), userID == 0)
+	return s.CreateRunEnv(ctx, projectID, kind, userID, nil)
+}
+
+// CreateRunEnv is CreateRun with env, NAME=value entries the run gets, kept
+// where an event's variables are so RunEventInput hands them to the run.
+func (s *Store) CreateRunEnv(ctx context.Context, projectID int64, kind string, userID int64, env []string) (int64, error) {
+	res, err := s.db.ExecContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, by_schedule, event_env) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		projectID, kind, StatusQueued, sql.NullInt64{Int64: userID, Valid: userID != 0}, now(), userID == 0, strings.Join(env, "\n"))
 	if err != nil {
 		return 0, err
 	}

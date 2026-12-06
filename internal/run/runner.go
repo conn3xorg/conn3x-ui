@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	conn3xexec "github.com/conn3xorg/conn3x-exec"
 
@@ -94,9 +95,15 @@ func (r *Runner) ReportFile(runID int64) string {
 	return filepath.Join(r.DataDir, "runs", fmt.Sprint(runID), "report.json")
 }
 
-// StartPlan queues a plan of p and returns the run's ID at once.
-func (r *Runner) StartPlan(ctx context.Context, p store.Project, userID int64) (int64, error) {
-	id, err := r.Store.CreateRun(ctx, p.ID, store.KindPlan, userID)
+// StartPlan queues a plan of p with vars, values for variables in
+// p.PlanVars by name, and returns the run's ID at once. A var PlanVarEnv
+// refuses is an error and starts nothing.
+func (r *Runner) StartPlan(ctx context.Context, p store.Project, userID int64, vars map[string]string) (int64, error) {
+	env, err := PlanVarEnv(p, vars)
+	if err != nil {
+		return 0, err
+	}
+	id, err := r.Store.CreateRunEnv(ctx, p.ID, store.KindPlan, userID, env)
 	if err != nil {
 		return 0, err
 	}
@@ -172,6 +179,51 @@ func (r *Runner) eventInput(id int64, env []string) ([]string, []string, error) 
 		limit = []string{"-limit=" + in.Limit}
 	}
 	return limit, append(slices.Clip(env), in.Env...), nil
+}
+
+// MaxPlanVar is the longest value, in bytes, a plan's variable may have.
+const MaxPlanVar = 4096
+
+// planVarName is a Terraform identifier, in ASCII, as an event rule's
+// variable is: a letter or _, then letters, digits, _ and -.
+var planVarName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
+
+// ValidatePlanVar accepts a name a project's plans may take a value for.
+func ValidatePlanVar(name string) error {
+	if !planVarName.MatchString(name) {
+		return fmt.Errorf("variable name %q needs a letter or _, then up to 63 letters, digits, _ and -", name)
+	}
+	return nil
+}
+
+// ErrPlanVar is a variable a plan can't take: not on the project's list, or
+// a value that is too long or has a newline or other control character.
+var ErrPlanVar = errors.New("bad variable")
+
+// PlanVarEnv turns vars into TF_VAR_<name>=value entries, in the order
+// p.PlanVars lists the names. Only those names, from that list, come out:
+// nothing else in a run's environment can be set this way, which is why
+// it needn't pass ValidateCredentialEnv. An empty value is left out, so
+// the configuration's default applies.
+func PlanVarEnv(p store.Project, vars map[string]string) ([]string, error) {
+	allowed := strings.Fields(p.PlanVars)
+	for name := range vars {
+		if !slices.Contains(allowed, name) || ValidatePlanVar(name) != nil {
+			return nil, fmt.Errorf("%w: %q isn't one of the variables %s's plans may take", ErrPlanVar, name, p.Name)
+		}
+	}
+	var env []string
+	for _, name := range allowed {
+		v := vars[name]
+		if v == "" {
+			continue
+		}
+		if len(v) > MaxPlanVar || strings.ContainsFunc(v, unicode.IsControl) {
+			return nil, fmt.Errorf("%w: %s is longer than %d bytes or has a newline or other control character", ErrPlanVar, name, MaxPlanVar)
+		}
+		env = append(env, "TF_VAR_"+name+"="+v)
+	}
+	return env, nil
 }
 
 // ErrCancelled is why a run's context ended when somebody pressed Cancel.

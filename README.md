@@ -141,6 +141,17 @@ Listening on anything other than localhost? Put TLS in front. The session cookie
 - **Branch or tag** and a **path** inside the repository.
 - **Conn3x binary**: a path, or `conn3x` for the one on PATH. Each project can pin a different one.
 - **Environment variables**: `NAME=value` lines the run gets, such as `AWS_PROFILE`. Plain text in the database, so nothing secret: that goes in credentials.
+- **Variables a plan may take**: variable names, one per line, such as `app_version` and `maintenance`. Each one gets a field beside **Plan**, so whoever may plan the project can say which version to deploy without a commit. See [Variables at plan time](#variables-at-plan-time).
+
+### Variables at plan time
+
+You want to deploy 1.4.2 today and 1.4.3 tomorrow. Committing a version bump each time is a chore, and putting `TF_VAR_app_version` in the project's environment changes every plan after it. So a site admin lists the variables a plan may take, and the planner fills them in when they press Plan.
+
+- Names follow Terraform's: a letter or `_`, then letters, digits, `_` and `-`, up to 64 characters. Only names on the list are taken; a plan sent with any other is refused and nothing starts, so nobody can set `allowed_cidrs` from the form if you didn't list it.
+- A value reaches the run as `TF_VAR_<name>` in its environment, never as `-var` on the command line, so it stays off the process list. The variable's own `type` and `validation` blocks check it, and a bad value fails the plan with the configuration's message.
+- A value is at most 4096 bytes and can't hold a newline, a NUL or any other control character. A blank field isn't sent, so the configuration's default applies.
+- The run page and the audit log show each value, so whoever approves the plan sees what was asked for. That also means a secret doesn't belong here: put it in [credentials](#credentials).
+- A value wins over an environment line with the same `TF_VAR_` name. An apply uses the plan it applies, values and all.
 
 Your configuration needs a remote state backend: S3, Azure Blob, GCS, `pg`, `http`, any of them. The UI holds no state, so losing the UI never loses state. A plan of a configuration with local state fails and says so. The check reads the backend Conn3x configured during `init`, so it works whichever file or module the backend block is in.
 
@@ -339,7 +350,8 @@ Without the sandbox (`-sandbox=off`, macOS, or an older kernel), a run executes 
 
 Either way:
 
-- **Only a site admin can change what a run executes:** a project's Git URL, its Conn3x binary and its environment variables. A project admin can't, and the form shows them read-only.
+- **Only a site admin can change what a run executes:** a project's Git URL, its Conn3x binary, its environment variables and the variables a plan may take. A project admin can't, and the form shows them read-only.
+- **A planner's values can only ever be `TF_VAR_<listed name>`.** The list is a site admin's; the run gets nothing else from the Plan form, so a planner can't set `PATH`, `LD_PRELOAD` or a `TF_` setting this way. A variable is only an input to the configuration, which the repository decides how to use. If yours puts one into a command, such as a `local-exec`, give it a `validation` block that allows only what the command expects.
 - **Only a site admin can add or delete an event rule.** A rule lets whoever holds its secret start runs of its project, and correct or converge with nobody approving. `/hooks/` is the one path that takes no session, so put the UI behind TLS before you give a rule's URL to anything.
 - **No credential can be named for a variable that changes how a run's programs start**, such as `PATH`, `LD_PRELOAD`, `GIT_SSH_COMMAND` or anything starting `TF_` or `CONN3X_`. They're refused when a credential is saved and again when a run starts.
 - **A run can still read what the system lets anyone read**, such as `/etc`, and use the network as this server can. Keep cloud metadata endpoints and internal services behind their own auth, as for any CI runner.
@@ -467,9 +479,9 @@ Who did what, and when. **Audit**, for site admins, lists it newest first, 50 to
 - sign-in, sign-out, and failed sign-ins, with why: a wrong password, a disabled account, or a name nobody has. That last one doesn't keep the name, in case it was a password typed in the wrong box.
 - sign-ins with OIDC and the issuer, and failed ones with why, such as a state or nonce that doesn't match or an expired ID token. Never a code or a token.
 - users created, by an admin or at a first OIDC sign-in, passwords reset or changed, site admin and disabled changes, and roles given or taken away.
-- projects created, edited and deleted; drift schedule changes, and webhook changes by host only.
+- projects created, edited and deleted; drift schedule changes, changes to the variables a plan may take, and webhook changes by host only.
 - credentials set or deleted, by name, and the key rotated, by count.
-- plans, applies and cancels, with the run, drift checks somebody started, and schedule mode changes.
+- plans, with the run and any variables given at plan time and their values, applies and cancels, with the run, drift checks somebody started, and schedule mode changes.
 - downloads of the log itself.
 
 No password or credential value is ever in it. An entry keeps the user's and project's names as they were, so it still reads right after either is gone. The table is append-only: the database refuses to change or delete an entry.

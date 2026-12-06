@@ -15,6 +15,9 @@
 <label for="env">Environment variables</label>
 <textarea id="env" name="env" placeholder="AWS_PROFILE=prod&#10;TF_VAR_region=eu-west-1"{{if not .User.Admin}} readonly{{end}}>{{.Data.Form.Env}}</textarea>
 <small>One NAME=value per line, stored in plain text. Put secrets in Credentials instead.{{if not .User.Admin}} Only a site admin can change the Git URL, the Conn3x binary and these, since they decide what runs on this server.{{end}}</small>
+<label for="plan_vars">Variables a plan may take</label>
+<textarea id="plan_vars" name="plan_vars" placeholder="app_version&#10;maintenance"{{if not .User.Admin}} readonly{{end}}>{{.Data.Form.PlanVars}}</textarea>
+<small>Variable names, one per line. Whoever may plan this project gets a field for each beside Plan, and the value reaches the run as <code>TF_VAR_name</code>, checked by the variable's type and validation. Nothing else can be set from there.{{if not .User.Admin}} Only a site admin can change this list.{{end}}</small>
 <label for="schedule">Drift check schedule</label>
 <input id="schedule" name="schedule" value="{{.Data.Form.Schedule}}" placeholder="6h, or 0 3 * * *">
 <small>An interval such as <code>1h</code> or <code>24h</code>, or five cron fields in UTC. Each check runs <code>conn3x plan -refresh-only</code>. Blank for none.</small>

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -80,7 +81,7 @@ type page struct {
 func New(st *store.Store, rn *run.Runner) *Server {
 	s := &Server{Store: st, Runner: rn, Log: log.Default(), pages: map[string]*template.Template{}, mux: http.NewServeMux()}
 	for _, name := range []string{"login", "projects", "project", "run", "runs", "users", "account", "audit", "forbidden", "hosts", "host"} {
-		s.pages[name] = template.Must(template.New("").Funcs(template.FuncMap{"lineText": lineText, "credEnv": run.CredentialEnv, "atLeast": store.RoleAtLeast, "roles": func() []string { return store.Roles }}).
+		s.pages[name] = template.Must(template.New("").Funcs(template.FuncMap{"lineText": lineText, "credEnv": run.CredentialEnv, "atLeast": store.RoleAtLeast, "planVars": strings.Fields, "roles": func() []string { return store.Roles }}).
 			ParseFS(files, "templates/layout.html", "templates/project_form.html", "templates/"+name+".html"))
 	}
 	s.mux.Handle("GET /static/", http.FileServerFS(files))
@@ -436,6 +437,16 @@ func projectForm(r *http.Request) (store.Project, error) {
 		return p, err
 	}
 	p.NotifyEmail = strings.Join(to, ", ")
+	var vars []string
+	for _, v := range strings.Fields(r.PostFormValue("plan_vars")) {
+		if err := run.ValidatePlanVar(v); err != nil {
+			return p, err
+		}
+		if !slices.Contains(vars, v) {
+			vars = append(vars, v)
+		}
+	}
+	p.PlanVars = strings.Join(vars, "\n")
 	return p, nil
 }
 
@@ -527,6 +538,9 @@ func (s *Server) auditSchedule(r *http.Request, p, old, saved store.Project) {
 	if was := cmp.Or(old.ScheduleMode, store.ModeReport); was != saved.ScheduleMode || old.MaxChanges != saved.MaxChanges || old.ScheduleRunsHandlers != saved.ScheduleRunsHandlers {
 		s.audit(r.Context(), sess(r).user, p, "schedule mode change", fmt.Sprintf("%s, at most %d changes, handlers %s, to %s, at most %d, handlers %s", was, old.MaxChanges, handlers(old), saved.ScheduleMode, saved.MaxChanges, handlers(saved)))
 	}
+	if old.PlanVars != saved.PlanVars {
+		s.audit(r.Context(), sess(r).user, p, "plan variables change", fmt.Sprintf("%q to %q", strings.Fields(old.PlanVars), strings.Fields(saved.PlanVars)))
+	}
 	if old.WebhookURL != saved.WebhookURL {
 		detail := "removed"
 		if saved.WebhookURL != "" {
@@ -550,8 +564,8 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request) {
 	// What a run executes, and with what environment, can run commands on
 	// this server and so reach every project's credentials; only a site
 	// admin may change it.
-	if err == nil && !sess(r).user.Admin && (form.GitURL != p.GitURL || form.Conn3xPath != p.Conn3xPath || form.Env != p.Env) {
-		err = errors.New("only a site admin can change the Git URL, the Conn3x binary or the environment variables")
+	if err == nil && !sess(r).user.Admin && (form.GitURL != p.GitURL || form.Conn3xPath != p.Conn3xPath || form.Env != p.Env || form.PlanVars != p.PlanVars) {
+		err = errors.New("only a site admin can change the Git URL, the Conn3x binary, the environment variables or the variables a plan may take")
 	}
 	// The mode, its limit and running handlers let the schedule change
 	// hosts with nobody approving, so they're a site admin's call too.
@@ -673,12 +687,28 @@ func (s *Server) startPlan(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	runID, err := s.Runner.StartPlan(r.Context(), p, sess(r).user.ID)
+	// Each var_<name> field is a value for variable <name>; StartPlan
+	// refuses a name not on the project's list.
+	vars := map[string]string{}
+	for k, v := range r.PostForm {
+		if name, ok := strings.CutPrefix(k, "var_"); ok {
+			vars[name] = strings.Join(v, "\n") // a name sent twice is refused, as a newline
+		}
+	}
+	runID, err := s.Runner.StartPlan(r.Context(), p, sess(r).user.ID, vars)
+	if errors.Is(err, run.ErrPlanVar) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
-	s.audit(r.Context(), sess(r).user, p, "plan", fmt.Sprintf("run %d", runID))
+	detail := fmt.Sprintf("run %d", runID)
+	if env, _ := run.PlanVarEnv(p, vars); len(env) > 0 {
+		detail += fmt.Sprintf(" with %q", env)
+	}
+	s.audit(r.Context(), sess(r).user, p, "plan", detail)
 	http.Redirect(w, r, fmt.Sprintf("/runs/%d", runID), http.StatusSeeOther)
 }
 
@@ -740,6 +770,9 @@ type runData struct {
 	HasReport bool
 	// Event is the body of the event that started the run, if one did.
 	Event string
+	// Vars is the TF_VAR_ entries the run was given by the person or event
+	// that started it.
+	Vars []string
 }
 
 // runAllowed loads a run, its project and the user's role on it, as
@@ -781,6 +814,12 @@ func (s *Server) loadRun(w http.ResponseWriter, r *http.Request) (runData, bool)
 			return d, false
 		}
 	}
+	in, err := s.Store.RunEventInput(r.Context(), d.Run.ID)
+	if err != nil {
+		s.fail(w, err)
+		return d, false
+	}
+	d.Vars = in.Env
 	d.CanCancel = !d.Run.Finished() && store.RoleAtLeast(d.Role, cancelRole(d.Run))
 	if d.Run.Kind == store.KindPlan && d.Run.Status == store.StatusSucceeded && d.Result.HasChanges() && mayApply(sess(r).user, d.Role, d.Project, d.Run) {
 		if d.CanApply, err = s.Store.Applicable(r.Context(), d.Run.ID); err != nil {
