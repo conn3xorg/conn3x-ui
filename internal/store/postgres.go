@@ -270,7 +270,9 @@ func (s *Store) migratePostgres() error {
 		return errors.New("the database's schema is newer than this conn3x-ui's: upgrade conn3x-ui")
 	}
 	for i := version; i < len(pgMigrations); i++ {
-		if _, err := tx.ExecContext(ctx, pgMigrations[i]); err != nil {
+		// The raw Tx: a migration is PostgreSQL's own SQL, which q would
+		// misread.
+		if _, err := tx.Tx.ExecContext(ctx, pgMigrations[i]); err != nil {
 			return errors.New("migration " + strconv.Itoa(i+1) + ": " + err.Error())
 		}
 	}
@@ -303,7 +305,11 @@ type db struct {
 var indexedBy = regexp.MustCompile(` INDEXED BY \w+`)
 
 // q readies a query and its arguments for the database: on PostgreSQL,
-// ? and ?N become $N, and bools become 0 and 1.
+// ? and ?N become $N, and bools become 0 and 1. It knows only the store's
+// own queries: it skips ? inside single quotes and nothing else, so a ?
+// in a comment, a double-quoted identifier, a $$ body or a jsonb ?
+// operator would be taken for a parameter. Keep such SQL out of queries
+// that go through it.
 func (d *db) q(query string, args []any) (string, []any) {
 	if !d.pg {
 		return query, args
