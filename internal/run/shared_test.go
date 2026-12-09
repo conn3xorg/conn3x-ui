@@ -51,7 +51,7 @@ func sharedStore(t *testing.T) *store.Store {
 
 func shortLeases(t *testing.T) {
 	old := [4]time.Duration{runLease, scheduleLease, leaseWait, cancelPoll}
-	runLease, scheduleLease, leaseWait, cancelPoll = 400*time.Millisecond, time.Hour, 20*time.Millisecond, 20*time.Millisecond
+	runLease, scheduleLease, leaseWait, cancelPoll = 2*time.Second, time.Hour, 20*time.Millisecond, 20*time.Millisecond
 	t.Cleanup(func() { runLease, scheduleLease, leaseWait, cancelPoll = old[0], old[1], old[2], old[3] })
 }
 
