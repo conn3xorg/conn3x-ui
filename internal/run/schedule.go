@@ -146,10 +146,14 @@ func (r *Runner) Schedule(ctx context.Context) {
 // Tick queues a drift check of each project whose schedule is due at now
 // and whose last check has finished. Once an hour it also removes step
 // results older than Retention from the fleet store. When instances share
-// the database, only the one holding the schedule's lease does either.
+// the database, only the one holding the schedule's lease does either, and
+// it first ends the runs of instances that stopped (Reap).
 func (r *Runner) Tick(ctx context.Context, now time.Time) {
 	if !r.leader(ctx) {
 		return
+	}
+	if r.Store.Shared() {
+		r.Reap(ctx) // before the projects, so a stuck check doesn't hold one back
 	}
 	if r.Retention > 0 && now.Sub(r.pruned) >= time.Hour {
 		r.pruned = now

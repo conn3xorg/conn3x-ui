@@ -293,7 +293,17 @@ var migrations = []string{
 	// lasts, so the index keeps forgetting the others' cheap.
 	`ALTER TABLE event_rules ADD COLUMN signature TEXT NOT NULL DEFAULT 'conn3x' CHECK (signature IN ('conn3x', 'github'));
 	CREATE INDEX event_deliveries_received ON event_deliveries(received_at);`,
+	// 24: the instance running a run, so a run whose instance stopped can
+	// be ended (conn3xorg/conn3x#1769). Runs left unfinished before this
+	// get one that never comes back.
+	`ALTER TABLE runs ADD COLUMN instance TEXT NOT NULL DEFAULT '';
+	UPDATE runs SET instance = '` + lostInstance + `' WHERE status IN ('queued', 'running');`,
 }
+
+// lostInstance is the instance of runs left unfinished before runs had
+// one. No instance is called that, so they're ended like any other
+// whose instance stopped.
+const lostInstance = "from before 24"
 
 // Store is the database.
 type Store struct {
@@ -667,9 +677,20 @@ func (s *Store) CreateApply(ctx context.Context, planID, userID int64) (int64, e
 	return id, err
 }
 
-// StartRun marks a run running.
-func (s *Store) StartRun(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE runs SET status=?, started_at=? WHERE id=?", StatusRunning, now(), id)
+// StartRun marks a queued run running, and says whether it was still
+// queued: EndOrphans may have ended it while it waited.
+func (s *Store) StartRun(ctx context.Context, id int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, "UPDATE runs SET status=?, started_at=? WHERE id=? AND status=?", StatusRunning, now(), id, StatusQueued)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// SetRunInstance records which instance runs the run, for EndOrphans.
+func (s *Store) SetRunInstance(ctx context.Context, id int64, instance string) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE runs SET instance=? WHERE id=?", instance, id)
 	return err
 }
 

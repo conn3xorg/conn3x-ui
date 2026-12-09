@@ -86,6 +86,99 @@ func (s *Store) CancelRequests(ctx context.Context) ([]int64, error) {
 	return ids, rows.Err()
 }
 
+// orphan is a queued or running run whose instance stopped: on
+// PostgreSQL, one that has neither its instance's lease nor its project's
+// lease held by that instance. A run whose instance isn't recorded yet is
+// left alone. On SQLite it's every queued or running run, as only a
+// stopped instance could have left one.
+func (s *Store) orphan() string {
+	if !s.db.pg {
+		return "status IN ('queued', 'running')"
+	}
+	return `status IN ('queued', 'running') AND instance <> '' AND NOT EXISTS (SELECT 1 FROM leases l
+		WHERE l.holder = runs.instance AND l.expires_at > clock_timestamp()
+		AND l.name IN ('instance ' || runs.instance, 'project ' || runs.project_id))`
+}
+
+// EndOrphans ends the queued and running runs that no instance is running
+// any more with status and errMsg, adding line as each one's last, and
+// returns them. With id, it looks only at that run. On SQLite, call it
+// only before any run starts.
+//
+// Each run is checked again as it's ended, in a statement of its own, so
+// a lease taken after the first look counts. A run that started since
+// then has another status and is left alone, and one that takes its
+// lease after it's ended finds StartRun refuse it.
+func (s *Store) EndOrphans(ctx context.Context, id int64, status, errMsg string, line []byte) ([]int64, error) {
+	q := "SELECT id, status FROM runs WHERE " + s.orphan()
+	args := []any{}
+	if id != 0 {
+		q += " AND id = ?"
+		args = append(args, id)
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	type run struct {
+		id     int64
+		status string
+	}
+	var found []run
+	for rows.Next() {
+		var r run
+		if err := rows.Scan(&r.id, &r.status); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		found = append(found, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var ended []int64
+	for _, r := range found {
+		ok, err := s.endOrphan(ctx, r.id, r.status, status, errMsg, line)
+		if err != nil {
+			return ended, err
+		}
+		if ok {
+			ended = append(ended, r.id)
+		}
+	}
+	return ended, nil
+}
+
+// endOrphan ends run id, if it's still an orphan with status was, and
+// adds line, in one transaction, so the output page sees the line by the
+// time it sees the run finished.
+func (s *Store) endOrphan(ctx context.Context, id int64, was, status, errMsg string, line []byte) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=? AND status=? AND "+s.orphan(),
+		status, errMsg, now(), id, was)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO run_events (run_id, seq, line) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?)",
+		id, id, line); err != nil {
+		return false, err
+	}
+	if s.db.pg {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM run_cancels WHERE run_id=?", id); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
+}
+
 // EventsAfter returns a run's raw lines after seq after, in order. The
 // first has seq after+1, as seqs have no gaps.
 func (s *Store) EventsAfter(ctx context.Context, runID, after int64) ([][]byte, error) {

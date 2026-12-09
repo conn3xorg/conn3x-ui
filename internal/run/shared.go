@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/conn3xorg/conn3x-ui/internal/store"
 )
 
 // When several instances share a PostgreSQL database (conn3xorg/conn3x#1769),
@@ -30,7 +32,59 @@ var (
 // couldn't be renewed, so another instance may have taken it.
 var ErrLostLease = errors.New("this instance couldn't renew its lease on the project, so another may run it: stopped")
 
+// ErrInstanceStopped is the error of a run that Reap ended.
+var ErrInstanceStopped = errors.New("the instance running this stopped before it finished")
+
 func projectLease(projectID int64) string { return fmt.Sprintf("project %d", projectID) }
+
+// beat keeps this instance's own lease, "instance" and its name, while
+// r.ctx lasts, so the others know its runs, queued ones included, have
+// somebody running them. It takes it before it returns, before any run.
+func (r *Runner) beat() {
+	if !r.Store.Shared() {
+		return
+	}
+	name, lease := "instance "+r.instance, runLease
+	renew := func() {
+		ctx, cancel := context.WithTimeout(r.ctx, lease/12)
+		defer cancel()
+		if _, err := r.Store.Lease(ctx, name, r.instance, lease); err != nil && r.ctx.Err() == nil {
+			r.Log.Printf("instance lease: %v", err)
+		}
+	}
+	renew()
+	go func() {
+		t := time.NewTicker(lease / 8)
+		defer t.Stop()
+		for {
+			select {
+			case <-r.ctx.Done():
+				return
+			case <-t.C:
+				renew()
+			}
+		}
+	}()
+}
+
+// Reap fails the queued and running runs whose instance stopped, by a
+// crash, kill -9 or the host going, with ErrInstanceStopped as their last
+// line, so their project's schedule goes on. On PostgreSQL the instance
+// holding the schedule's lease does it each Tick: a run is ended once
+// neither its instance's lease nor its project's is held by that
+// instance, at most runLease after the instance stopped. On SQLite, call
+// it once at start, before any run: every unfinished run is then one the
+// last start left behind.
+func (r *Runner) Reap(ctx context.Context) {
+	msg := ErrInstanceStopped.Error()
+	ended, err := r.Store.EndOrphans(ctx, 0, store.StatusFailed, msg, noteLine("Error: "+msg))
+	if err != nil && ctx.Err() == nil {
+		r.Log.Printf("ending runs whose instance stopped: %v", err)
+	}
+	if len(ended) > 0 {
+		r.Log.Printf("failed runs %v: %s", ended, msg)
+	}
+}
 
 // hold waits for project projectID's lease, which keeps any other instance
 // from running it, then keeps it renewed until release. A lease that can't

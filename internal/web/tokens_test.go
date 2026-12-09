@@ -371,7 +371,8 @@ func TestAPIRunStatus(t *testing.T) {
 	if _, found := out["changes"]; found || out["started_at"] != nil || out["finished_at"] != nil {
 		t.Fatalf("queued run has a result or timestamps: %+v", out)
 	}
-	check(e.st.StartRun(ctx, runID))
+	_, err = e.st.StartRun(ctx, runID)
+	check(err)
 	_, err = e.st.AppendEvent(ctx, runID, []byte(`{"type":"change_summary","changes":{"add":2,"change":1,"remove":3,"operation":"plan"}}`))
 	check(err)
 	out = readState(readTok, store.StatusRunning)

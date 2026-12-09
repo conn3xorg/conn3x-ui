@@ -60,7 +60,8 @@ func shortLeases(t *testing.T) {
 func TestProjectLease(t *testing.T) {
 	st := sharedStore(t)
 	shortLeases(t)
-	ctx := context.Background()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
 	a, b := New(ctx, st, t.TempDir()), New(ctx, st, t.TempDir())
 
 	releaseA, err := a.hold(ctx, 1, 7, func(error) { t.Error("a's lease was lost") })
@@ -220,5 +221,100 @@ func TestReadRunWritten(t *testing.T) {
 		if b, err := ReadRunWritten(filepath.Join(dir, name)); err == nil {
 			t.Errorf("%s read: %q", name, b)
 		}
+	}
+}
+
+// Reap fails a run whose instance stopped and leaves a live instance's;
+// Cancel ends a stopped instance's run itself, as nobody else would; and
+// a run ended while it waited for its project doesn't run once it gets it.
+func TestReap(t *testing.T) {
+	st := sharedStore(t)
+	shortLeases(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	a, b := New(ctx, st, t.TempDir()), New(ctx, st, t.TempDir())
+	p := store.Project{Name: "web", GitURL: "https://example.com/r.git", GitRef: "main", Path: ".", Conn3xPath: "conn3x"}
+	var err error
+	if p.ID, err = st.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	run := func(instance string, start bool) int64 {
+		t.Helper()
+		id, err := st.CreateRun(ctx, p.ID, store.KindDrift, 0)
+		if err == nil {
+			err = st.SetRunInstance(ctx, id, instance)
+		}
+		if err == nil && start {
+			_, err = st.StartRun(ctx, id)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	status := func(id int64) store.Run {
+		t.Helper()
+		r, err := st.Run(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	live, gone := run(a.instance, false), run("gone", true)
+	time.Sleep(runLease / 4) // a few of a's renewals
+	b.Reap(ctx)
+	if r := status(gone); r.Status != store.StatusFailed || r.Error != ErrInstanceStopped.Error() {
+		t.Errorf("stopped instance's run: %s %q", r.Status, r.Error)
+	}
+	if r := status(live); r.Status != store.StatusQueued {
+		t.Errorf("live instance's run: %s", r.Status)
+	}
+
+	orphan := run("gone", false)
+	if err := b.Cancel(orphan); err != nil {
+		t.Fatal(err)
+	}
+	if r := status(orphan); r.Status != store.StatusCancelled {
+		t.Errorf("cancelled orphan is %s", r.Status)
+	}
+	if ids, _ := st.CancelRequests(ctx); len(ids) != 0 {
+		t.Errorf("cancel requests nobody will hear: %v", ids)
+	}
+	st.FinishRun(ctx, live, store.StatusSucceeded, "")
+
+	// a stops renewing its own lease while its run waits for the project.
+	inst := "instance " + a.instance
+	st.Release(ctx, inst, a.instance)
+	if ok, err := st.Lease(ctx, inst, "thief", time.Hour); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	lease := projectLease(p.ID)
+	if ok, err := st.Lease(ctx, lease, "thief", time.Hour); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	waiting, _ := st.CreateRun(ctx, p.ID, store.KindDrift, 0)
+	ran, returned := false, make(chan struct{})
+	go func() {
+		a.run(waiting, p, func(context.Context, []string) error { ran = true; return nil })
+		close(returned)
+	}()
+	for deadline := time.Now().Add(5 * time.Second); status(waiting).Status != store.StatusFailed; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the waiting run of a stopped instance wasn't ended")
+		}
+		b.Reap(ctx)
+	}
+	st.Release(ctx, lease, "thief")
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ended run kept waiting")
+	}
+	if r := status(waiting); ran || r.Status != store.StatusFailed {
+		t.Errorf("an ended run ran (%v), or became %s", ran, r.Status)
+	}
+	if ok, _ := st.Lease(ctx, lease, "next", time.Hour); !ok {
+		t.Error("the ended run kept its project's lease")
 	}
 }

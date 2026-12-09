@@ -81,8 +81,10 @@ type Runner struct {
 
 // New makes a Runner. Cancelling ctx interrupts every running conn3x.
 func New(ctx context.Context, st *store.Store, dataDir string) *Runner {
-	return &Runner{Store: st, DataDir: dataDir, Log: log.Default(), ctx: ctx,
+	r := &Runner{Store: st, DataDir: dataDir, Log: log.Default(), ctx: ctx,
 		locks: map[int64]*sync.Mutex{}, subs: map[int64]map[chan Line]struct{}{}, cancels: map[int64]context.CancelCauseFunc{}, hide: map[int64]*strings.Replacer{}, splayed: map[int64]time.Time{}, Retention: 90 * 24 * time.Hour, instance: store.Token(8)}
+	r.beat()
+	return r
 }
 
 // Wait blocks until every run has finished.
@@ -322,6 +324,10 @@ func (r *Runner) Cancel(runID int64) error {
 	cancel := r.cancels[runID]
 	r.mu.Unlock()
 	if cancel == nil && r.Store.Shared() {
+		// Nobody to hear it when the run's instance stopped: end it here.
+		if ended, err := r.Store.EndOrphans(context.Background(), runID, store.StatusCancelled, "", noteLine("Cancelled")); err != nil || len(ended) > 0 {
+			return err
+		}
 		// Another instance may have it; it hears through watchCancels.
 		if ok, err := r.Store.RequestCancel(context.Background(), runID); err != nil || ok {
 			return err
@@ -359,15 +365,23 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 		r.mu.Unlock()
 		cancel(nil)
 	}()
+	bg := context.Background()
+	if err := r.Store.SetRunInstance(bg, id, r.instance); err != nil {
+		r.Log.Printf("run %d: %v", id, err)
+	}
 	m := r.lock(p.ID)
 	m.Lock()
 	defer m.Unlock()
-	bg := context.Background()
 	release, err := r.hold(ctx, id, p.ID, cancel)
 	if err == nil {
 		defer release()
-		if err := r.Store.StartRun(bg, id); err != nil {
+		if started, err := r.Store.StartRun(bg, id); err != nil {
 			r.Log.Printf("run %d: %v", id, err)
+		} else if !started {
+			// Ended while it waited, as if this instance had stopped.
+			r.Log.Printf("run %d: ended before it started, so it doesn't run", id)
+			r.done(id)
+			return
 		}
 	}
 	status, msg := store.StatusSucceeded, ""
@@ -403,6 +417,11 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 	if err := r.Store.FinishRun(bg, id, status, msg); err != nil {
 		r.Log.Printf("run %d: %v", id, err)
 	}
+	r.done(id)
+}
+
+// done tells the run's readers it has finished.
+func (r *Runner) done(id int64) {
 	r.mu.Lock()
 	for ch := range r.subs[id] {
 		ch <- Line{Done: true}
@@ -957,8 +976,12 @@ func (r *Runner) record(id int64) func(conn3xexec.Event) error {
 // note adds a line of conn3x-ui's own to the run, as a conn3x_ui event, so
 // the log reads in order and Group can show it.
 func (r *Runner) note(id int64, msg string) {
+	r.emit(id, noteLine(msg))
+}
+
+func noteLine(msg string) []byte {
 	line, _ := json.Marshal(map[string]any{"@level": "info", "@message": msg, "@timestamp": time.Now(), "type": "conn3x_ui"})
-	r.emit(id, line)
+	return line
 }
 
 func (r *Runner) emit(id int64, line []byte) error {

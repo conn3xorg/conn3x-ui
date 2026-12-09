@@ -249,6 +249,9 @@ var pgMigrations = []string{
 		name TEXT PRIMARY KEY,
 		value BYTEA NOT NULL
 	);`,
+	// 3: SQLite's 24, the instance running a run.
+	`ALTER TABLE runs ADD COLUMN instance TEXT NOT NULL DEFAULT '';
+	UPDATE runs SET instance = '` + lostInstance + `' WHERE status IN ('queued', 'running');`,
 }
 
 // openPostgres opens the PostgreSQL database at dsn and brings its schema

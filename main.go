@@ -615,6 +615,7 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 	if mailer != nil { // a nil *Mailer in the interface would look set
 		runner.Mailer = mailer
 	}
+	runner.Reap(ctx) // runs a crash or kill -9 left queued or running
 	if n, err := runner.RemoveLeftovers(); err != nil {
 		return err
 	} else if n > 0 {
