@@ -174,3 +174,32 @@ func TestDatabaseSource(t *testing.T) {
 		}
 	}
 }
+
+// Weak ways of reaching PostgreSQL are warned about at start, and the
+// warnings never quote the URL.
+func TestDatabaseWarnings(t *testing.T) {
+	t.Setenv("PGPASSFILE", "")
+	t.Setenv("PGSSLCERT", "")
+	for dsn, want := range map[string]int{
+		filepath.Join("data", "conn3x-ui.db"):                                  0,
+		"postgres://ui:s3cret@127.0.0.1/ui":                                    0,
+		"postgres://ui:s3cret@localhost/ui?sslmode=disable":                    0,
+		"postgres://ui:s3cret@db.example/ui?sslmode=verify-full":               0,
+		"postgres://ui@db.example/ui?sslmode=verify-full&sslcert=/c&sslkey=/k": 0,
+		"postgres://ui@127.0.0.1/ui":                                           1, // trust or peer
+		"postgres://ui:s3cret@db.example/ui":                                   1, // sslmode=prefer
+		"postgres://ui:s3cret@db.example/ui?sslmode=require":                   1,
+		"postgres://ui@db.example/ui":                                          2,
+		"postgres://ui@/ui?host=/run/postgresql":                               1,
+	} {
+		got := databaseWarnings(dsn)
+		if len(got) != want {
+			t.Errorf("%s: %q", dsn, got)
+		}
+		for _, w := range got {
+			if strings.Contains(w, "s3cret") || strings.Contains(w, "db.example") {
+				t.Errorf("warning quotes the URL: %s", w)
+			}
+		}
+	}
+}

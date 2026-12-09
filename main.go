@@ -113,6 +113,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	for _, w := range databaseWarnings(dsn) {
+		log.Print(w)
+	}
 	if err := serve(*listen, *data, dsn, key, *publicURL, oc, gc, mailer, *retention, sandboxed, *metrics); err != nil {
 		log.Fatal(err)
 	}
@@ -379,6 +382,32 @@ func (d databaseSource) dsn(data string) (string, error) {
 		return "", errors.New("the database must be a postgres:// or postgresql:// URL")
 	}
 	return u, nil
+}
+
+// databaseWarnings says what's weak about how the UI reaches PostgreSQL at
+// dsn, without quoting it. Runs share the UI's host and network, so a role
+// the server lets in on trust or peer auth is one any run can sign in as.
+func databaseWarnings(dsn string) []string {
+	u, err := url.Parse(dsn)
+	if !store.IsPostgres(dsn) || err != nil {
+		return nil
+	}
+	q := u.Query()
+	_, password := u.User.Password()
+	var out []string
+	if !password && !q.Has("password") && !q.Has("passfile") && !q.Has("sslcert") && os.Getenv("PGPASSFILE") == "" && os.Getenv("PGSSLCERT") == "" {
+		out = append(out, "the PostgreSQL URL has no password, passfile or client certificate. If the server lets this role in on trust or peer auth, any run can sign in as it too: give the role a password")
+	}
+	host := u.Hostname()
+	if q.Has("host") {
+		host = q.Get("host")
+	}
+	ip := net.ParseIP(host)
+	local := host == "" || host == "localhost" || strings.HasPrefix(host, "/") || ip != nil && ip.IsLoopback()
+	if mode := q.Get("sslmode"); !local && mode != "verify-full" && mode != "verify-ca" {
+		out = append(out, "the PostgreSQL URL names another host without sslmode=verify-full or verify-ca, so anyone on the way can read or change what the UI sends it")
+	}
+	return out
 }
 
 // smtpPasswordEnv holds the SMTP password when -smtp-password-file doesn't.
