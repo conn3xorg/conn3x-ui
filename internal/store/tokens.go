@@ -53,7 +53,7 @@ func (s *Store) CreateAPIToken(ctx context.Context, userID int64, name string, d
 	rand.Read(b)
 	token := TokenPrefix + base64.RawURLEncoding.EncodeToString(b)
 	t := time.Now().UTC()
-	_, err := s.db.ExecContext(ctx, "INSERT INTO api_tokens (user_id, name, hash, created_at, expires_at, scope, project_id) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, 0))",
+	_, err := s.db.ExecContext(ctx, "INSERT INTO api_tokens (user_id, name, hash, created_at, expires_at, scope, project_id) VALUES (?, ?, ?, ?, ?, ?, NULLIF(CAST(? AS BIGINT), 0))",
 		userID, name, tokenHash(token), t.Format(time.RFC3339), t.AddDate(0, 0, days).Format(time.RFC3339), scope, projectID)
 	if IsDuplicate(err) {
 		return "", fmt.Errorf("you already have a token called %s", name)

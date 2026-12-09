@@ -875,3 +875,41 @@ func TestBadText(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Filters that take an ID, 0 for any, work with IDs past 32 bits, which
+// PostgreSQL would read as int4 from the 0 alone.
+func TestBigIDs(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	const big = 1 << 33
+	if _, err := s.db.Exec("INSERT INTO users (id, name, password_hash, created_at) VALUES (?, 'u', '', '')", big); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("INSERT INTO projects (id, name, git_url, git_ref, path, conn3x_path, env, created_at, updated_at) VALUES (?, 'p', '', 'main', '.', 'conn3x', '', '', '')", big); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRole(ctx, big, big, RoleViewer); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Audit(ctx, Entry{UserID: big, UserName: "u", ProjectID: big, ProjectName: "p", Action: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if es, err := s.AuditLog(ctx, AuditFilter{UserID: big, ProjectID: big}, 10, 0); err != nil || len(es) != 1 {
+		t.Errorf("audit log: %+v %v", es, err)
+	}
+	if err := s.AuditEach(ctx, AuditFilter{UserID: big}, 0, func(Entry) error { return nil }); err != nil {
+		t.Errorf("audit each: %v", err)
+	}
+	if _, err := s.History(ctx, Filter{ProjectID: big, UserID: big}, 10, 0); err != nil {
+		t.Errorf("history: %v", err)
+	}
+	if _, err := s.StepResults(ctx, big, ResultFilter{}, 10); err != nil {
+		t.Errorf("step results: %v", err)
+	}
+	if _, err := s.HostSummaries(ctx, big); err != nil {
+		t.Errorf("host summaries: %v", err)
+	}
+	if _, err := s.CreateAPIToken(ctx, big, "t", 1, ScopeRun, big); err != nil {
+		t.Errorf("token: %v", err)
+	}
+}

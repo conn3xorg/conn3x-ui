@@ -94,7 +94,7 @@ func noNUL(v any) any {
 
 // visible keeps a query to the projects userID can view; 0 is a site
 // admin, who sees all of them.
-const visible = "(?1 = 0 OR project_id IN (SELECT project_id FROM roles WHERE user_id = ?1))"
+const visible = "(CAST(?1 AS BIGINT) = 0 OR project_id IN (SELECT project_id FROM roles WHERE user_id = ?1))"
 
 // FleetHost is what the store knows about one host in one project.
 type FleetHost struct {

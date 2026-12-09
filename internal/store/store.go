@@ -726,8 +726,8 @@ type Filter struct {
 // each run's HostOutcome is how it came out on that host.
 func (s *Store) History(ctx context.Context, f Filter, limit, offset int) ([]Run, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT "+runCols+", COALESCE((SELECT outcome FROM run_hosts h WHERE h.run_id = runs.id AND h.host = ?3), '') FROM runs "+
-		"WHERE (?1 = 0 OR project_id = ?1) AND (?2 = '' OR status = ?2 OR outcome = ?2) AND (?3 = '' OR EXISTS (SELECT 1 FROM run_hosts h WHERE h.run_id = runs.id AND h.host = ?3)) "+
-		"AND (?6 = 0 OR project_id IN (SELECT project_id FROM roles WHERE user_id = ?6)) "+
+		"WHERE (CAST(?1 AS BIGINT) = 0 OR project_id = ?1) AND (?2 = '' OR status = ?2 OR outcome = ?2) AND (?3 = '' OR EXISTS (SELECT 1 FROM run_hosts h WHERE h.run_id = runs.id AND h.host = ?3)) "+
+		"AND (CAST(?6 AS BIGINT) = 0 OR project_id IN (SELECT project_id FROM roles WHERE user_id = ?6)) "+
 		"ORDER BY id DESC LIMIT ?4 OFFSET ?5", f.ProjectID, f.Status, f.Host, limit, offset, f.UserID)
 	if err != nil {
 		return nil, err
@@ -1398,7 +1398,7 @@ type Entry struct {
 	Detail      string
 }
 
-const auditInsert = "INSERT INTO audit (at, user_id, user_name, project_id, project_name, action, detail) VALUES (?, NULLIF(?, 0), ?, NULLIF(?, 0), ?, ?, ?)"
+const auditInsert = "INSERT INTO audit (at, user_id, user_name, project_id, project_name, action, detail) VALUES (?, NULLIF(CAST(? AS BIGINT), 0), ?, NULLIF(CAST(? AS BIGINT), 0), ?, ?, ?)"
 
 // Audit appends e to the audit log, at now.
 func (s *Store) Audit(ctx context.Context, e Entry) error {
@@ -1425,7 +1425,7 @@ type AuditFilter struct {
 // entry with ID after, oldest first, for an export.
 func (s *Store) AuditEach(ctx context.Context, f AuditFilter, after int64, fn func(Entry) error) error {
 	rows, err := s.db.QueryContext(ctx, "SELECT id, at, COALESCE(user_id, 0), user_name, COALESCE(project_id, 0), project_name, action, detail FROM audit "+
-		"WHERE (?1 = 0 OR user_id = ?1) AND (?2 = 0 OR project_id = ?2) AND id > ?3 ORDER BY id", f.UserID, f.ProjectID, after)
+		"WHERE (CAST(?1 AS BIGINT) = 0 OR user_id = ?1) AND (CAST(?2 AS BIGINT) = 0 OR project_id = ?2) AND id > ?3 ORDER BY id", f.UserID, f.ProjectID, after)
 	if err != nil {
 		return err
 	}
@@ -1446,7 +1446,7 @@ func (s *Store) AuditEach(ctx context.Context, f AuditFilter, after int64, fn fu
 // first offset and returning at most limit.
 func (s *Store) AuditLog(ctx context.Context, f AuditFilter, limit, offset int) ([]Entry, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT id, at, COALESCE(user_id, 0), user_name, COALESCE(project_id, 0), project_name, action, detail FROM audit "+
-		"WHERE (?1 = 0 OR user_id = ?1) AND (?2 = 0 OR project_id = ?2) ORDER BY id DESC LIMIT ?3 OFFSET ?4", f.UserID, f.ProjectID, limit, offset)
+		"WHERE (CAST(?1 AS BIGINT) = 0 OR user_id = ?1) AND (CAST(?2 AS BIGINT) = 0 OR project_id = ?2) ORDER BY id DESC LIMIT ?3 OFFSET ?4", f.UserID, f.ProjectID, limit, offset)
 	if err != nil {
 		return nil, err
 	}
