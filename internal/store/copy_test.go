@@ -68,11 +68,12 @@ func TestCopyFrom(t *testing.T) {
 	if _, err := src.CreateAPIToken(ctx, uid, "ci", 30, "read", 0); err != nil {
 		t.Fatal(err)
 	}
-	// SQLite keeps what it's given: bytes in a TEXT column, text in a BLOB.
+	// SQLite keeps what it's given: bytes in a TEXT column, text in a
+	// BLOB, backslash and all.
 	if _, err := src.db.Exec("UPDATE projects SET env = CAST('A=1' AS BLOB)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := src.db.Exec("INSERT INTO run_events VALUES (?, 99, 'text line')", plan); err != nil {
+	if _, err := src.db.Exec(`INSERT INTO run_events VALUES (?, 99, 'text \\x41 line')`, plan); err != nil {
 		t.Fatal(err)
 	}
 	src.Audit(ctx, Entry{UserID: uid, UserName: "alice", Action: "project created", Detail: "web"})
@@ -85,13 +86,18 @@ func TestCopyFrom(t *testing.T) {
 		return os.ReadFile(filepath.Join(data, "runs", fmt.Sprint(id), name))
 	}
 
-	// A dry run counts, then leaves the database empty.
 	dst, err := Open(pgSchema(t, dsn))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dst.Close()
+	// Without the key, sealed rows would go unchecked and plans unsealed.
+	if _, err := dst.CopyFrom(ctx, src, readFile, true); err == nil || !strings.Contains(err.Error(), "needs the key") {
+		t.Fatalf("no key: %v", err)
+	}
 	dst.SetKey(key)
+
+	// A dry run counts, then leaves the database empty.
 	if _, err := dst.CopyFrom(ctx, src, readFile, false); err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
@@ -188,4 +194,77 @@ func tableRows(t *testing.T, s *Store, table string) []string {
 		out = slices.DeleteFunc(out, func(r string) bool { return strings.Contains(r, "store copied from SQLite") })
 	}
 	return out
+}
+
+// Text PostgreSQL refuses, from a store written before text() guarded
+// writes, is cleaned and counted rather than failing the copy; an empty
+// blob stays empty; a dry run leaves the sequences where they were; and a
+// database with only a lease in it is still refused.
+func TestCopyCleans(t *testing.T) {
+	dsn := os.Getenv("CONN3X_UI_TEST_POSTGRES")
+	if dsn == "" {
+		t.Skip("set CONN3X_UI_TEST_POSTGRES")
+	}
+	ctx := context.Background()
+	src, err := Open(filepath.Join(t.TempDir(), "conn3x-ui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	pid, _ := src.CreateProject(ctx, Project{Name: "web"})
+	run, _ := src.CreateRun(ctx, pid, KindPlan, 0)
+	for _, q := range []string{
+		"UPDATE runs SET error = 'bad \xff byte' || char(0) WHERE id = ?",
+		"INSERT INTO run_events VALUES (?, 1, X'')",
+		"INSERT INTO audit (at, user_name, project_name, action, detail) VALUES ('', '', '', 'a', CAST(X'6E756C00' AS TEXT))",
+	} {
+		if _, err := src.db.Exec(q, run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	none := func(int64, string) ([]byte, error) { return nil, os.ErrNotExist }
+
+	dst, err := Open(pgSchema(t, dsn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.CopyFrom(ctx, src, none, false); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := dst.CreateProject(ctx, Project{Name: "after a dry run"}); err != nil || id != 1 {
+		t.Errorf("a dry run moved the sequence: %d %v", id, err)
+	}
+	if _, err := dst.CopyFrom(ctx, src, none, true); err == nil {
+		t.Error("copied into a database with a project in it")
+	}
+	if err := dst.DeleteProject(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.Lease(ctx, "schedule", "a", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.CopyFrom(ctx, src, none, true); err == nil || !strings.Contains(err.Error(), "leases") {
+		t.Errorf("copied into a database with a lease in it: %v", err)
+	}
+	dst.db.Exec("DELETE FROM leases")
+
+	counts, err := dst.CopyFrom(ctx, src, none, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleaned := map[string]int64{}
+	for _, c := range counts {
+		cleaned[c.Table] = c.Cleaned
+	}
+	if cleaned["runs"] != 1 || cleaned["audit"] != 1 || cleaned["projects"] != 0 {
+		t.Errorf("cleaned: %v", cleaned)
+	}
+	if r, err := dst.Run(ctx, run); err != nil || r.Error != "bad \uFFFD byte" {
+		t.Errorf("run error: %q %v", r.Error, err)
+	}
+	var line []byte
+	if err := dst.db.QueryRow("SELECT line FROM run_events WHERE run_id = ?", run).Scan(&line); err != nil || len(line) != 0 {
+		t.Errorf("empty line: %q %v", line, err)
+	}
 }

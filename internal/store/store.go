@@ -940,26 +940,40 @@ func (s *Store) Secrets(ctx context.Context, projectID int64) ([]Secret, error) 
 // errWrongKey is a sealed value the key doesn't open.
 const errWrongKey = "isn't the key the credentials were saved with. Start with that key, or rotate to a new one with conn3x-ui rotate-key"
 
-// CheckKey opens one saved credential, so a wrong key stops conn3x-ui at
-// start rather than at the first run that needs it. It returns how many
-// credentials are saved; with none, or no key, there's nothing to open.
+// CheckKey opens one saved credential and one event rule's secret, so a
+// wrong key stops conn3x-ui at start rather than at the first run that
+// needs it. It returns how many credentials are saved; with no key there's
+// nothing to open.
 func (s *Store) CheckKey(ctx context.Context) (int, error) {
 	var n int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM credentials").Scan(&n); err != nil || n == 0 || s.aead == nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM credentials").Scan(&n); err != nil || s.aead == nil {
 		return n, err
 	}
-	var projectID int64
-	var name string
-	var sealed []byte
-	if err := s.db.QueryRowContext(ctx, "SELECT project_id, name, value FROM credentials LIMIT 1").Scan(&projectID, &name, &sealed); err != nil {
-		return n, err
+	if n > 0 {
+		var projectID int64
+		var name string
+		var sealed []byte
+		if err := s.db.QueryRowContext(ctx, "SELECT project_id, name, value FROM credentials LIMIT 1").Scan(&projectID, &name, &sealed); err != nil {
+			return n, err
+		}
+		plain, err := s.open(projectID, name, sealed)
+		if err != nil {
+			return n, errors.New("the credentials key " + errWrongKey)
+		}
+		clear(plain)
 	}
-	plain, err := s.open(projectID, name, sealed)
+	// A store can have event rules and no credentials.
+	var id int64
+	err := s.db.QueryRowContext(ctx, "SELECT id FROM event_rules LIMIT 1").Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return n, nil
+	}
 	if err != nil {
-		return n, errors.New("the credentials key " + errWrongKey)
+		return n, err
 	}
-	clear(plain)
-	return n, nil
+	_, secret, err := s.EventRule(ctx, id)
+	clear(secret)
+	return n, err
 }
 
 // open opens a credential's sealed value with the store's key.

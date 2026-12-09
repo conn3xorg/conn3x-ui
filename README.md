@@ -121,7 +121,7 @@ With Azure Key Vault, keep the key as a secret:
 
 The same works for anything with a CLI that prints a secret, such as `bao kv get -field=key secret/conn3x-ui` or `op read op://ops/conn3x-ui/key`. The machine the UI runs on needs the right to decrypt or read, and nothing more: an instance role, a workload identity or a managed identity, rather than a long-lived cloud key.
 
-At start, the UI opens one saved credential with the key. If it won't open, the UI doesn't start, so a wrong key shows up now and not at the first run that needs it. Start without a key while credentials are saved and the log says how many, and that their projects' runs will fail until the key is back.
+At start, the UI opens one saved credential and one event rule's secret with the key. If either won't open, the UI doesn't start, so a wrong key shows up now and not at the first run that needs it. Start without a key while credentials are saved and the log says how many, and that their projects' runs will fail until the key is back.
 
 To move to a new key, stop the UI (every instance of it, on a shared PostgreSQL database), then re-seal every credential under it:
 
@@ -176,9 +176,9 @@ The audit log's triggers refuse every change and delete, but they're the owner's
 `copy-to-postgres` copies a SQLite store into a new PostgreSQL database: users, sessions, projects, roles, credentials, event rules, API tokens, runs and their output, the fleet store, and the audit log, with the same IDs. Credentials and event rule secrets are copied sealed, so they open with the same key. Saved plans and apply reports move from `-data/runs` into the database, sealed with the key when you give it one. It's one transaction: anything goes wrong and the database is left as it was.
 
 1. Make the two roles and the database as above, but don't start the UI on it: the copy creates the schema, and refuses a database that has anything in it.
-2. Stop the UI.
-3. Back up `-data`. The copy only reads it, but it's the store you're leaving.
-4. Copy, with the owner's URL, since it creates the schema. Give the credentials key if there is one; with credentials saved, the copy won't go without it:
+2. Stop the UI. The copy doesn't check that you have, and a UI still running would keep writing to the SQLite file after the copy has read it.
+3. Back up `-data`. The copy brings an older SQLite file's schema up to date in place, as starting the UI would, and otherwise only reads it.
+4. Copy, with the owner's URL, since it creates the schema. Give the credentials key if there is one. With credentials or event rules saved, the copy won't go without it, and it checks that the key opens them first:
 
    ```sh
    (umask 077; echo 'postgres://conn3x_ui_owner:PASSWORD@db.example.com/conn3x_ui?sslmode=verify-full' > conn3x-ui.owner.database)
@@ -186,7 +186,9 @@ The audit log's triggers refuse every change and delete, but they're the owner's
    ./conn3x-ui copy-to-postgres -data ./data -database-file conn3x-ui.owner.database -key-file conn3x-ui.key
    ```
 
-   It prints each table's rows in SQLite and in PostgreSQL, and fails, keeping nothing, if any pair differs. `-dry-run` does the whole copy and the count, then rolls back; only the empty schema stays. `run_counts` is rebuilt from the runs rather than copied, so a count that has gone to zero in SQLite isn't carried over. Shared-instance tables, such as leases and cancel requests, start empty. The audit log keeps every entry, and its triggers stay on: they refuse changes and deletes, not inserts. The copy adds one entry of its own, with how many runs, audit entries and saved files it brought.
+   It prints each table's rows in SQLite and in PostgreSQL, and fails, keeping nothing, if any pair differs. `-dry-run` does the whole copy and the count, then rolls back; only the empty schema stays, with its ID sequences untouched. `run_counts` is rebuilt from the runs rather than copied, so a count that has gone to zero in SQLite isn't carried over. Shared-instance tables, such as leases and cancel requests, start empty. The audit log keeps every entry, and its triggers stay on: they refuse changes and deletes, not inserts. The copy adds one entry of its own, with how many runs, audit entries and saved files it brought.
+
+   PostgreSQL refuses text with a NUL byte or invalid UTF-8, which a store from before conn3x-ui#90 can hold, say in a run's error or an audit entry. The copy drops each NUL and puts U+FFFD in place of each bad byte, as the UI does for everything it writes now, and the `cleaned` column counts the values it changed in each table. That's the one place the copy doesn't match SQLite byte for byte, and the audit log can't be fixed in SQLite first, since its triggers refuse changes.
 5. Give the UI's role its grants, as for a new database, and start the UI with its own URL in `-database-file`. Keep `-data`: the UI still needs it for checkouts.
 
 A saved plan or report that's a link, isn't a plain file, or is over 64 MB stops the copy, as it would stop a run.

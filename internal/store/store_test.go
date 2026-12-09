@@ -687,6 +687,20 @@ func TestCheckKey(t *testing.T) {
 	if _, err := s.CheckKey(ctx); err == nil || !strings.Contains(err.Error(), "rotate-key") || strings.Contains(err.Error(), "tok") {
 		t.Errorf("wrong key: %v", err)
 	}
+
+	// An event rule's secret alone is enough to catch a wrong key.
+	s.SetKey(key)
+	s.DeleteCredential(ctx, pid, "TOKEN")
+	if _, _, err := s.CreateEventRule(ctx, EventRule{ProjectID: pid, Name: "r", Mode: "report"}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.CheckKey(ctx); n != 0 || err != nil {
+		t.Errorf("right key, a rule only: %d %v", n, err)
+	}
+	s.SetKey(other)
+	if _, err := s.CheckKey(ctx); err == nil || !strings.Contains(err.Error(), "rotate-key") {
+		t.Errorf("wrong key, a rule only: %v", err)
+	}
 }
 
 func TestRotateKey(t *testing.T) {

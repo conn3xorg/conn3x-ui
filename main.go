@@ -386,11 +386,10 @@ func copyToPostgres(data, dsn string, keySrc keySource, dryRun bool) error {
 		}
 	}
 	ctx := context.Background()
-	// A wrong key would seal the plans so nothing opens them.
-	if n, err := src.CheckKey(ctx); err != nil {
+	// A wrong key would seal the plans so nothing opens them. CopyFrom
+	// refuses no key when anything is sealed.
+	if _, err := src.CheckKey(ctx); err != nil {
 		return err
-	} else if n > 0 && key == nil {
-		return fmt.Errorf("%d credentials are saved, so give the key they were saved with, from -key-file, -key-command or %s: saved plans are sealed with it", n, keyEnv)
 	}
 	dst, err := store.Open(dsn)
 	if err != nil {
@@ -405,8 +404,9 @@ func copyToPostgres(data, dsn string, keySrc keySource, dryRun bool) error {
 	counts, err := dst.CopyFrom(ctx, src, func(id int64, name string) ([]byte, error) {
 		return run.ReadRunWritten(filepath.Join(data, "runs", strconv.FormatInt(id, 10), name))
 	}, !dryRun)
+	fmt.Printf("%-18s %10s %10s %10s\n", "table", "SQLite", "PostgreSQL", "cleaned")
 	for _, c := range counts {
-		fmt.Printf("%-18s %10d %10d\n", c.Table, c.From, c.To)
+		fmt.Printf("%-18s %10d %10d %10d\n", c.Table, c.From, c.To, c.Cleaned)
 	}
 	switch {
 	case err != nil:
