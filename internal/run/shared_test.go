@@ -7,8 +7,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io/fs"
 	"net/url"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -146,5 +148,77 @@ func TestCancelOnAnotherInstance(t *testing.T) {
 	st.FinishRun(context.Background(), id, store.StatusCancelled, "")
 	if err := b.Cancel(id); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("cancel of a finished run: %v", err)
+	}
+}
+
+// A renewal that errs, or hangs on the database past its own timeout,
+// still stops the run by half the lease, and a stop ends keep at once.
+func TestLeaseRenewalFails(t *testing.T) {
+	shortLeases(t)
+	st, err := store.Open(filepath.Join(t.TempDir(), "ui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	r := New(context.Background(), st, t.TempDir())
+	hang := make(chan struct{})
+	defer close(hang)
+	for name, renew := range map[string]func(context.Context) (bool, error){
+		"errors":           func(context.Context) (bool, error) { return false, errors.New("connection refused") },
+		"hangs":            func(context.Context) (bool, error) { <-hang; return true, nil }, // ignores its context
+		"another has it":   func(context.Context) (bool, error) { return false, nil },
+		"times out on ctx": func(ctx context.Context) (bool, error) { <-ctx.Done(); return false, ctx.Err() },
+	} {
+		lost := make(chan error, 1)
+		began := time.Now()
+		stop := r.keep(1, began, renew, func(err error) { lost <- err })
+		select {
+		case err := <-lost:
+			if !errors.Is(err, ErrLostLease) {
+				t.Errorf("%s: lost with %v", name, err)
+			}
+			if d := time.Since(began); d > runLease/2+runLease/8 {
+				t.Errorf("%s: stopped after %v, past half the lease", name, d)
+			}
+		case <-time.After(runLease):
+			t.Errorf("%s: the run kept going past the lease", name)
+		}
+		stop()
+	}
+
+	// Renewals that work keep it going past the lease, until stop.
+	lost := make(chan error, 1)
+	stop := r.keep(1, time.Now(), func(context.Context) (bool, error) { return true, nil }, func(err error) { lost <- err })
+	select {
+	case err := <-lost:
+		t.Errorf("renewed, yet lost: %v", err)
+	case <-time.After(2 * runLease):
+	}
+	stop()
+}
+
+// A plan or report is taken only as a regular file of a sane size: a run
+// could leave a link to the credentials key, or a file to fill the memory.
+func TestReadRunWritten(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "key")
+	os.WriteFile(secret, []byte("the key"), 0o600)
+	os.WriteFile(filepath.Join(dir, "plan.bin"), []byte("plan"), 0o600)
+	os.Symlink(secret, filepath.Join(dir, "link.json"))
+	os.Mkdir(filepath.Join(dir, "dir.json"), 0o700)
+	big, _ := os.Create(filepath.Join(dir, "big.bin"))
+	big.Truncate(maxRunFile + 1)
+	big.Close()
+
+	if b, err := readRunWritten(filepath.Join(dir, "plan.bin")); err != nil || string(b) != "plan" {
+		t.Errorf("plan: %q %v", b, err)
+	}
+	if _, err := readRunWritten(filepath.Join(dir, "none.json")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing: %v", err)
+	}
+	for _, name := range []string{"link.json", "dir.json", "big.bin"} {
+		if b, err := readRunWritten(filepath.Join(dir, name)); err == nil {
+			t.Errorf("%s read: %q", name, b)
+		}
 	}
 }

@@ -189,7 +189,8 @@ func (r *Runner) Tick(ctx context.Context, now time.Time) {
 			continue
 		}
 		if due && r.splay(p, now) {
-			if _, err := r.StartDrift(ctx, p, 0); err != nil {
+			// ErrNotApplicable: another instance just started it.
+			if _, err := r.StartDrift(ctx, p, 0); err != nil && !errors.Is(err, store.ErrNotApplicable) {
 				r.Log.Printf("schedule: project %d: %v", p.ID, err)
 			}
 		}

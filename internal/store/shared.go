@@ -107,11 +107,16 @@ func (s *Store) EventsAfter(ctx context.Context, runID, after int64) ([][]byte, 
 
 // A run file's first byte says whether the rest is sealed with the
 // credentials key. A plan holds what the state holds, secrets included, so
-// it's sealed whenever there's a key.
+// it's sealed whenever there's a key, and with a key only a sealed one
+// opens: a plain one could have been written by anyone who can write to
+// the database. rotate-key seals the plain ones.
 const (
 	filePlain  = 0
 	fileSealed = 1
 )
+
+// errPlainFile is a plain run file read while there's a key.
+var errPlainFile = errors.New("it was saved without the credentials key, so it's refused now there is one: plan again, or run rotate-key to seal it")
 
 func fileAD(runID int64, name string) []byte { return fmt.Appendf(nil, "run file %d/%s", runID, name) }
 
@@ -124,10 +129,14 @@ func sealFile(aead cipher.AEAD, runID int64, name string, data []byte) []byte {
 	return aead.Seal(append([]byte{fileSealed}, nonce...), nonce, data, fileAD(runID, name))
 }
 
-func openFile(aead cipher.AEAD, runID int64, name string, b []byte) ([]byte, error) {
+// openFile opens a run file with aead. A plain one opens only without a
+// key, or with plainOK.
+func openFile(aead cipher.AEAD, runID int64, name string, b []byte, plainOK bool) ([]byte, error) {
 	switch {
-	case len(b) > 0 && b[0] == filePlain:
+	case len(b) > 0 && b[0] == filePlain && (aead == nil || plainOK):
 		return b[1:], nil
+	case len(b) > 0 && b[0] == filePlain:
+		return nil, errPlainFile
 	case len(b) == 0 || b[0] != fileSealed:
 		return nil, errors.New("damaged")
 	case aead == nil:
@@ -161,7 +170,7 @@ func (s *Store) RunFile(ctx context.Context, runID int64, name string) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	return openFile(s.aead, runID, name, b)
+	return openFile(s.aead, runID, name, b, false)
 }
 
 // HasRunFile says whether SaveRunFile kept run runID's file name.
@@ -171,41 +180,51 @@ func (s *Store) HasRunFile(ctx context.Context, runID int64, name string) (bool,
 	return n > 0, err
 }
 
-// resealFiles re-seals every sealed run file from old to next, inside
-// RotateKey's transaction. Only PostgreSQL keeps run files.
-func resealFiles(ctx context.Context, tx *tx, old, next cipher.AEAD) error {
-	type row struct {
+// resealFiles seals every run file under next, inside RotateKey's
+// transaction: the sealed ones opened with old, the plain ones as they
+// are. One that won't open, damaged or sealed under some other key, is
+// removed rather than failing the rotation, since a plan can be made
+// again; it returns how many were. Only PostgreSQL keeps run files.
+func resealFiles(ctx context.Context, tx *tx, old, next cipher.AEAD) (removed int, err error) {
+	type key struct {
 		runID int64
 		name  string
-		b     []byte
 	}
-	var all []row
-	rows, err := tx.QueryContext(ctx, "SELECT run_id, name, data FROM run_files WHERE get_byte(data, 0) = ?", fileSealed)
+	var all []key
+	rows, err := tx.QueryContext(ctx, "SELECT run_id, name FROM run_files")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for rows.Next() {
-		var r row
-		if err := rows.Scan(&r.runID, &r.name, &r.b); err != nil {
+		var k key
+		if err := rows.Scan(&k.runID, &k.name); err != nil {
 			rows.Close()
-			return err
+			return 0, err
 		}
-		all = append(all, r)
+		all = append(all, k)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return 0, err
 	}
-	for _, r := range all {
-		plain, err := openFile(old, r.runID, r.name, r.b)
+	// One at a time, as a plan can be tens of megabytes.
+	for _, k := range all {
+		var b []byte
+		if err := tx.QueryRowContext(ctx, "SELECT data FROM run_files WHERE run_id = ? AND name = ?", k.runID, k.name).Scan(&b); err != nil {
+			return removed, err
+		}
+		plain, err := openFile(old, k.runID, k.name, b, true)
 		if err != nil {
-			return fmt.Errorf("run %d's %s won't open: %w", r.runID, r.name, err)
+			removed++
+			_, err = tx.ExecContext(ctx, "DELETE FROM run_files WHERE run_id = ? AND name = ?", k.runID, k.name)
+		} else {
+			_, err = tx.ExecContext(ctx, "UPDATE run_files SET data = ? WHERE run_id = ? AND name = ?", sealFile(next, k.runID, k.name, plain), k.runID, k.name)
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE run_files SET data = ? WHERE run_id = ? AND name = ?", sealFile(next, r.runID, r.name, plain), r.runID, r.name); err != nil {
-			return err
+		if err != nil {
+			return removed, err
 		}
 	}
-	return nil
+	return removed, nil
 }
 
 // SharedKey returns the random 32-byte key called name that every

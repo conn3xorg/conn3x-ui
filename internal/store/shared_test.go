@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -125,10 +126,13 @@ func TestRunFiles(t *testing.T) {
 	if len(raw) == 0 || bytes.Contains(raw, []byte("hunter2")) {
 		t.Errorf("with a key, the plan is kept in the clear: %q", raw)
 	}
-	for _, id := range []int64{plain, sealed} {
-		if b, err := s.RunFile(ctx, id, "plan.bin"); err != nil || !bytes.Equal(b, plan) {
-			t.Errorf("run %d: %q %v", id, b, err)
-		}
+	if b, err := s.RunFile(ctx, sealed, "plan.bin"); err != nil || !bytes.Equal(b, plan) {
+		t.Errorf("sealed: %q %v", b, err)
+	}
+	// With a key, a plain one is refused: anyone who can write to the
+	// database could have put it there.
+	if _, err := s.RunFile(ctx, plain, "plan.bin"); !errors.Is(err, errPlainFile) {
+		t.Errorf("plain with a key: %v", err)
 	}
 	if ok, err := s.HasRunFile(ctx, sealed, "plan.bin"); !ok || err != nil {
 		t.Errorf("has: %v %v", ok, err)
@@ -148,15 +152,27 @@ func TestRunFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Rotating the key re-seals it; without a key it won't open.
+	// Rotating the key re-seals the sealed one, seals the plain one, and
+	// removes one that won't open rather than failing.
+	if _, err := s.db.Exec("INSERT INTO run_files VALUES (?, 'damaged', ?)", plain, []byte{fileSealed, 1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.RotateKey(ctx, bytes.Repeat([]byte{2}, 32)); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := s.RunFile(ctx, sealed, "plan.bin"); err != nil || !bytes.Equal(b, plan) {
-		t.Errorf("after rotation: %q %v", b, err)
+	for _, id := range []int64{plain, sealed} {
+		if b, err := s.RunFile(ctx, id, "plan.bin"); err != nil || !bytes.Equal(b, plan) {
+			t.Errorf("run %d after rotation: %q %v", id, b, err)
+		}
+	}
+	if ok, _ := s.HasRunFile(ctx, plain, "damaged"); ok {
+		t.Error("rotation kept a file that won't open")
+	}
+	if got := auditActions(t, s); !strings.Contains(got, "1 saved plans or reports that wouldn't open removed") {
+		t.Errorf("audit: %s", got)
 	}
 	s.aead = nil
-	if _, err := s.RunFile(ctx, sealed, "plan.bin"); !errors.Is(err, ErrNoKey) {
+	if _, err := s.RunFile(ctx, plain, "plan.bin"); !errors.Is(err, ErrNoKey) {
 		t.Errorf("no key: %v", err)
 	}
 
@@ -182,5 +198,93 @@ func TestSharedKey(t *testing.T) {
 	}
 	if k3, _ := s.SharedKey(ctx, "other"); bytes.Equal(k1, k3) {
 		t.Error("two names share a key")
+	}
+}
+
+// auditActions is the audit log's details, one line each.
+func auditActions(t *testing.T, s *Store) string {
+	t.Helper()
+	rows, err := s.db.Query("SELECT action || ': ' || detail FROM audit ORDER BY id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var l string
+		rows.Scan(&l)
+		out = append(out, l)
+	}
+	return strings.Join(out, "\n")
+}
+
+// A scheduled check waits for the last one, however many instances start
+// it at once; a check somebody starts still queues behind it.
+func TestCreateScheduledDrift(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	pid, err := s.CreateProject(ctx, Project{Name: "web", GitURL: "https://example.com/r.git", GitRef: "main", Path: ".", Conn3xPath: "conn3x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.CreateScheduledDrift(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rn, _ := s.Run(ctx, first); !rn.BySchedule || rn.Kind != KindDrift || rn.Status != StatusQueued || rn.CreatedBy.Valid {
+		t.Errorf("run %+v", rn)
+	}
+	if _, err := s.CreateScheduledDrift(ctx, pid); !errors.Is(err, ErrNotApplicable) {
+		t.Errorf("while the last runs: %v", err)
+	}
+	if _, err := s.CreateRun(ctx, pid, KindDrift, 0); err != nil {
+		t.Errorf("a check started by hand: %v", err)
+	}
+	if _, err := s.CreateScheduledDrift(ctx, pid); !errors.Is(err, ErrNotApplicable) {
+		t.Errorf("while a newer check is queued: %v", err)
+	}
+	s.db.Exec("UPDATE runs SET status = ?", StatusSucceeded)
+	if _, err := s.CreateScheduledDrift(ctx, pid); err != nil {
+		t.Errorf("once they've finished: %v", err)
+	}
+
+}
+
+// Two instances, each sure it leads, at once: one run.
+func TestScheduledDriftAcrossInstances(t *testing.T) {
+	if os.Getenv("CONN3X_UI_TEST_POSTGRES") == "" {
+		t.Skip("set CONN3X_UI_TEST_POSTGRES")
+	}
+	dsn := pgSchema(t, os.Getenv("CONN3X_UI_TEST_POSTGRES"))
+	var both [2]*Store
+	for i := range both {
+		st, err := Open(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		both[i] = st
+	}
+	ctx := context.Background()
+	pid, err := both[0].CreateProject(ctx, Project{Name: "web", GitURL: "https://example.com/r.git", GitRef: "main", Path: ".", Conn3xPath: "conn3x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errs := make(chan error, 20)
+	for i := range 20 {
+		st := both[i%2]
+		go func() { _, err := st.CreateScheduledDrift(ctx, pid); errs <- err }()
+	}
+	started := 0
+	for range 20 {
+		switch err := <-errs; {
+		case err == nil:
+			started++
+		case !errors.Is(err, ErrNotApplicable):
+			t.Error(err)
+		}
+	}
+	if started != 1 {
+		t.Errorf("%d scheduled checks started at once", started)
 	}
 }

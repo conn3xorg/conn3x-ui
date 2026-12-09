@@ -470,6 +470,9 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 	if err != nil {
 		return err
 	}
+	if key == nil && st.Shared() {
+		log.Print("no credentials key, so saved plans and apply reports are kept in the database unsealed, though a plan holds the state's secrets")
+	}
 	if key == nil && saved > 0 {
 		log.Printf("no credentials key, but %d credentials are saved: runs of their projects will fail until the UI starts with the key they were saved with, from -key-file or %s", saved, keyEnv)
 	} else if key == nil {

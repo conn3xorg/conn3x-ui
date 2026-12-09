@@ -1056,7 +1056,9 @@ func streamHeaders(w http.ResponseWriter) {
 	w.Header().Set("X-Accel-Buffering", "no")
 }
 
-// eventPoll is how often pollEvents reads a run's new lines.
+// eventPoll is how often pollEvents reads a running run's new lines; a
+// queued one, which may wait long for its project, is read a fifth as
+// often.
 var eventPoll = time.Second
 
 // pollEvents is runEvents when other instances share the database: any of
@@ -1090,10 +1092,14 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, runID, after
 			return
 		}
 		rc.Flush()
+		wait := eventPoll
+		if rn.Status == store.StatusQueued {
+			wait *= 5
+		}
 		select {
 		case <-r.Context().Done():
 			return
-		case <-time.After(eventPoll):
+		case <-time.After(wait):
 		}
 	}
 }

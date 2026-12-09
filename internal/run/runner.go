@@ -104,18 +104,49 @@ func (r *Runner) ReportFile(runID int64) string {
 // the data directory, or in the database when other instances share it,
 // so the one that applies a plan needn't be the one that made it.
 func (r *Runner) keepFile(id int64, name, src string) error {
+	b, err := readRunWritten(src)
+	if err != nil {
+		return err
+	}
 	if r.Store.Shared() {
-		b, err := os.ReadFile(src)
-		if err != nil {
-			return err
-		}
 		return r.Store.SaveRunFile(context.Background(), id, name, b)
 	}
 	dst := filepath.Join(r.DataDir, "runs", fmt.Sprint(id), name)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	return copyFile(src, dst)
+	return os.WriteFile(dst, b, 0o600)
+}
+
+// maxRunFile is the most a saved plan or report may hold.
+const maxRunFile = 64 << 20
+
+// readRunWritten reads a file a run wrote in its checkout, which the run
+// could have made anything: it must be a regular file, not a link to one
+// such as the credentials key, and no bigger than maxRunFile.
+func readRunWritten(path string) ([]byte, error) {
+	base := filepath.Base(path)
+	before, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("the run's %s isn't a regular file", base)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// The same file Lstat saw, not one swapped in for it since.
+	if after, err := f.Stat(); err != nil || !os.SameFile(before, after) {
+		return nil, fmt.Errorf("the run's %s changed as it was read", base)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxRunFile+1))
+	if err == nil && len(b) > maxRunFile {
+		err = fmt.Errorf("the run's %s is bigger than %d MB", base, maxRunFile>>20)
+	}
+	return b, err
 }
 
 // RunFile reads run id's file name that keepFile kept, or fs.ErrNotExist.
@@ -177,12 +208,17 @@ func (r *Runner) StartApply(ctx context.Context, plan store.Run, p store.Project
 }
 
 // StartDrift queues a drift check of p, started by userID, or by its
-// schedule when userID is 0, and returns the run's ID at once. When the
+// schedule when userID is 0, and returns the run's ID at once. The
+// schedule's is store.ErrNotApplicable while p's last check runs. When the
 // check finds drift or fails, p's webhook hears about it. Only a check the
 // schedule started goes on to correct or converge: one somebody started
 // is for looking.
 func (r *Runner) StartDrift(ctx context.Context, p store.Project, userID int64) (int64, error) {
-	id, err := r.Store.CreateRun(ctx, p.ID, store.KindDrift, userID)
+	create := func() (int64, error) { return r.Store.CreateRun(ctx, p.ID, store.KindDrift, userID) }
+	if userID == 0 {
+		create = func() (int64, error) { return r.Store.CreateScheduledDrift(ctx, p.ID) }
+	}
+	id, err := create()
 	if err != nil {
 		return 0, err
 	}
@@ -906,23 +942,6 @@ func backendType(work string) (string, error) {
 		return "local", nil
 	}
 	return s.Backend.Type, nil
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
 }
 
 // record stores each event and notes the Conn3x version.
