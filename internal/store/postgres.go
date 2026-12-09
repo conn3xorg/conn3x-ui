@@ -276,14 +276,24 @@ func (s *Store) migratePostgres() error {
 	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(?)", migrationLock); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)"); err != nil {
+	// A schema that's up to date needs nothing but SELECT on
+	// schema_version, so the UI can run as a role that can't change it.
+	var exists bool
+	if err := tx.QueryRowContext(ctx, "SELECT to_regclass('schema_version') IS NOT NULL").Scan(&exists); err != nil {
 		return err
 	}
-	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_version").Scan(&version); err != nil {
+	if exists {
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_version").Scan(&version); err != nil {
+			return err
+		}
+	} else if _, err := tx.ExecContext(ctx, "CREATE TABLE schema_version (version INTEGER NOT NULL)"); err != nil {
 		return err
 	}
 	if version > len(pgMigrations) {
 		return errors.New("the database's schema is newer than this conn3x-ui's: upgrade conn3x-ui")
+	}
+	if version == len(pgMigrations) {
+		return tx.Commit()
 	}
 	for i := version; i < len(pgMigrations); i++ {
 		// The raw Tx: a migration is PostgreSQL's own SQL, which q would

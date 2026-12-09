@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -925,5 +926,60 @@ func TestOpenPostgresTimeout(t *testing.T) {
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Errorf("took %v", d)
+	}
+}
+
+// On PostgreSQL the UI can run as a role with only DML grants, and none
+// to change the audit log, once its owner has migrated the schema.
+func TestPostgresRuntimeRole(t *testing.T) {
+	dsn := os.Getenv("CONN3X_UI_TEST_POSTGRES")
+	if dsn == "" {
+		t.Skip("set CONN3X_UI_TEST_POSTGRES")
+	}
+	owner := pgSchema(t, dsn)
+	s, err := Open(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := strings.TrimPrefix(regexp.MustCompile(`search_path=\w+`).FindString(owner), "search_path=")
+	role, pw := "role_"+Token(6), Token(12)
+	for _, q := range []string{
+		"CREATE ROLE " + role + " LOGIN PASSWORD '" + pw + "'",
+		"GRANT USAGE ON SCHEMA " + schema + " TO " + role,
+		"GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA " + schema + " TO " + role,
+		"REVOKE UPDATE, DELETE ON audit FROM " + role,
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	t.Cleanup(func() {
+		if admin, err := sql.Open("pgx", dsn); err == nil {
+			admin.Exec("DROP OWNED BY " + role)
+			admin.Exec("DROP ROLE " + role)
+			admin.Close()
+		}
+	})
+	u, _ := url.Parse(owner)
+	u.User = url.UserPassword(role, pw)
+	rt, err := Open(u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	ctx := context.Background()
+	pid, err := rt.CreateProject(ctx, Project{Name: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.CreateRun(ctx, pid, KindPlan, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Audit(ctx, Entry{Action: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.db.Exec("UPDATE audit SET detail = 'x'"); err == nil {
+		t.Error("the runtime role changed the audit log")
 	}
 }
