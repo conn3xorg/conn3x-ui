@@ -1403,8 +1403,16 @@ const auditInsert = "INSERT INTO audit (at, user_id, user_name, project_id, proj
 // Audit appends e to the audit log, at now.
 func (s *Store) Audit(ctx context.Context, e Entry) error {
 	_, err := s.db.ExecContext(ctx, auditInsert,
-		now(), e.UserID, e.UserName, e.ProjectID, e.ProjectName, e.Action, e.Detail)
+		now(), e.UserID, text(e.UserName), e.ProjectID, text(e.ProjectName), text(e.Action), text(e.Detail))
 	return err
+}
+
+// text is s as any TEXT column takes it: valid UTF-8, without NUL, both of
+// which PostgreSQL refuses. A write that mustn't fail on what a request
+// sent, such as an audit entry or the event a claimed run keeps, goes
+// through it.
+func text(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "\uFFFD")
 }
 
 // AuditFilter narrows AuditLog. A zero field matches every entry.

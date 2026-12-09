@@ -848,3 +848,30 @@ func TestOpenPostgresHidesPassword(t *testing.T) {
 		}
 	}
 }
+
+// An event body or audit detail that isn't valid UTF-8, or holds a NUL,
+// which PostgreSQL refuses, is still written, so an event whose debounce
+// was claimed still starts its run.
+func TestBadText(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	if err := s.SetKey(make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := s.CreateProject(ctx, Project{Name: "p"})
+	rule, _, err := s.CreateEventRule(ctx, EventRule{ProjectID: pid, Name: "r", Mode: ModeReport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := "a\x00b\xffc"
+	id, err := s.CreateEventRun(ctx, rule, bad, EventInput{Limit: bad, Env: []string{"TF_VAR_x=" + bad}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, err := s.EventBody(ctx, id); err != nil || body != "ab\uFFFDc" {
+		t.Errorf("%q %v", body, err)
+	}
+	if err := s.Audit(ctx, Entry{UserName: bad, ProjectName: bad, Action: bad, Detail: bad}); err != nil {
+		t.Fatal(err)
+	}
+}

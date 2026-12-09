@@ -226,7 +226,7 @@ type EventInput struct {
 func (s *Store) CreateEventRun(ctx context.Context, rule EventRule, body string, in EventInput) (int64, error) {
 	var id int64
 	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_at, event_rule_id, event_rule_name, event_body, event_limit, event_env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-		rule.ProjectID, KindDrift, StatusQueued, now(), rule.ID, rule.Name, body, in.Limit, strings.Join(in.Env, "\n")).Scan(&id)
+		rule.ProjectID, KindDrift, StatusQueued, now(), rule.ID, rule.Name, text(body), text(in.Limit), text(strings.Join(in.Env, "\n"))).Scan(&id)
 	return id, err
 }
 
