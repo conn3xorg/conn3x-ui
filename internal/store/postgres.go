@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -237,13 +238,28 @@ func openPostgres(dsn string) (*Store, error) {
 	if err != nil {
 		return nil, errors.New("the PostgreSQL URL doesn't parse")
 	}
+	// Enough for the runs and pages of one instance, well under a managed
+	// database's default max_connections of 100, so a second instance
+	// fits beside it.
+	sqlDB.SetMaxOpenConns(10)
+	sqlDB.SetMaxIdleConns(10)
 	s := &Store{db: &db{DB: sqlDB, pg: true}}
+	// A database that doesn't answer fails start, rather than hanging it.
+	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	defer cancel()
+	if err := sqlDB.PingContext(ctx); err != nil {
+		sqlDB.Close()
+		return nil, err
+	}
 	if err := s.migratePostgres(); err != nil {
 		sqlDB.Close()
 		return nil, err
 	}
 	return s, nil
 }
+
+// connectTimeout bounds the first connection at start; a test shortens it.
+var connectTimeout = 30 * time.Second
 
 // migrationLock is the advisory lock that keeps two instances starting at
 // once from migrating the same database together.

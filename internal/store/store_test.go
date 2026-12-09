@@ -913,3 +913,17 @@ func TestBigIDs(t *testing.T) {
 		t.Errorf("token: %v", err)
 	}
 }
+
+// A PostgreSQL that doesn't answer fails Open within connectTimeout.
+func TestOpenPostgresTimeout(t *testing.T) {
+	defer func(d time.Duration) { connectTimeout = d }(connectTimeout)
+	connectTimeout = 500 * time.Millisecond
+	start := time.Now()
+	// 192.0.2.0/24 is TEST-NET-1: nothing answers there.
+	if _, err := Open("postgres://ui@192.0.2.1:5432/ui"); err == nil {
+		t.Fatal("opened a database that isn't there")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %v", d)
+	}
+}
