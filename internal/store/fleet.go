@@ -59,7 +59,7 @@ func (s *Store) SaveStepResults(ctx context.Context, runID, projectID int64, res
 // SaveFacts keeps what a data source of type source read about host, the
 // latest for each project, in place of what it read before.
 func (s *Store) SaveFacts(ctx context.Context, projectID int64, host, source string, facts map[string]any, runID int64) error {
-	b, err := json.Marshal(facts)
+	b, err := json.Marshal(noNUL(facts))
 	if err != nil {
 		return err
 	}
@@ -67,6 +67,29 @@ func (s *Store) SaveFacts(ctx context.Context, projectID int64, host, source str
 		"ON CONFLICT (project_id, host, source) DO UPDATE SET facts=excluded.facts, run_id=excluded.run_id, at=excluded.at",
 		projectID, host, source, string(b), runID, now())
 	return err
+}
+
+// noNUL is v with every NUL taken out of its keys and strings. PostgreSQL's
+// jsonb refuses \u0000, and one such fact would break the hosts page for
+// every host.
+func noNUL(v any) any {
+	switch v := v.(type) {
+	case string:
+		return strings.ReplaceAll(v, "\x00", "")
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, e := range v {
+			out[strings.ReplaceAll(k, "\x00", "")] = noNUL(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, e := range v {
+			out[i] = noNUL(e)
+		}
+		return out
+	}
+	return v
 }
 
 // visible keeps a query to the projects userID can view; 0 is a site
