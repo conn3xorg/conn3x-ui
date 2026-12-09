@@ -86,24 +86,28 @@ func (s *Store) CancelRequests(ctx context.Context) ([]int64, error) {
 	return ids, rows.Err()
 }
 
-// orphan is a queued or running run whose instance stopped: on
-// PostgreSQL, one that has neither its instance's lease nor its project's
-// lease held by that instance. A run whose instance isn't recorded yet is
-// left alone. On SQLite it's every queued or running run, as only a
-// stopped instance could have left one.
+// orphan is a queued or running run whose instance stopped. On
+// PostgreSQL, that's one with neither its instance's lease nor its
+// project's lease held by that instance. A run with no instance, made by
+// a release before runs had one, or with lostInstance, left unfinished
+// when the migration ran, may be an older instance's that's still going,
+// so any live lease on its project covers it. On SQLite it's every queued
+// or running run, as only a stopped instance could have left one.
 func (s *Store) orphan() string {
 	if !s.db.pg {
 		return "status IN ('queued', 'running')"
 	}
-	return `status IN ('queued', 'running') AND instance <> '' AND NOT EXISTS (SELECT 1 FROM leases l
-		WHERE l.holder = runs.instance AND l.expires_at > clock_timestamp()
-		AND l.name IN ('instance ' || runs.instance, 'project ' || runs.project_id))`
+	return `status IN ('queued', 'running') AND NOT EXISTS (SELECT 1 FROM leases l
+		WHERE l.expires_at > clock_timestamp() AND (
+			(l.holder = runs.instance AND l.name IN ('instance ' || runs.instance, 'project ' || runs.project_id))
+			OR (runs.instance IN ('', '` + lostInstance + `') AND l.name = 'project ' || runs.project_id)))`
 }
 
 // EndOrphans ends the queued and running runs that no instance is running
 // any more with status and errMsg, adding line as each one's last, and
 // returns them. With id, it looks only at that run. On SQLite, call it
-// only before any run starts.
+// only before any run starts. On PostgreSQL it also removes the leases of
+// instances that have stopped.
 //
 // Each run is checked again as it's ended, in a statement of its own, so
 // a lease taken after the first look counts. A run that started since
@@ -147,6 +151,13 @@ func (s *Store) EndOrphans(ctx context.Context, id int64, status, errMsg string,
 			ended = append(ended, r.id)
 		}
 	}
+	if s.db.pg && id == 0 {
+		// One row per start otherwise; a stopped instance's runs were just
+		// ended, so its expired lease says nothing more.
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM leases WHERE name LIKE 'instance %' AND expires_at < clock_timestamp()"); err != nil {
+			return ended, err
+		}
+	}
 	return ended, nil
 }
 
@@ -154,6 +165,10 @@ func (s *Store) EndOrphans(ctx context.Context, id int64, status, errMsg string,
 // adds line, in one transaction, so the output page sees the line by the
 // time it sees the run finished.
 func (s *Store) endOrphan(ctx context.Context, id int64, was, status, errMsg string, line []byte) (bool, error) {
+	// As AppendEvent, so this process's lines and the last one don't pick
+	// the same seq; before the transaction, as SQLite has one connection.
+	s.appendMu.Lock()
+	defer s.appendMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -167,9 +182,24 @@ func (s *Store) endOrphan(ctx context.Context, id int64, was, status, errMsg str
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return false, err
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO run_events (run_id, seq, line) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?)",
-		id, id, line); err != nil {
-		return false, err
+	// A stalled instance may still be writing the run's lines: a seq it
+	// took first is skipped, and the next statement sees it.
+	for try := 0; ; try++ {
+		res, err := tx.ExecContext(ctx, "INSERT INTO run_events (run_id, seq, line) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?) ON CONFLICT (run_id, seq) DO NOTHING",
+			id, id, line)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return false, err
+		}
+		if n == 1 {
+			break
+		}
+		if try == 9 {
+			return false, fmt.Errorf("run %d: its last line kept losing its place to new ones", id)
+		}
 	}
 	if s.db.pg {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM run_cancels WHERE run_id=?", id); err != nil {

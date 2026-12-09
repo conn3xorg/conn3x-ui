@@ -175,7 +175,7 @@ func TestNotifyPlanAndApply(t *testing.T) {
 	}
 
 	mailer := &fakeMailer{}
-	runner := New(ctx, st, t.TempDir())
+	runner := mustNew(t, ctx, st, t.TempDir())
 	runner.Log = log.New(io.Discard, "", 0)
 	runner.Mailer = mailer
 	t.Cleanup(runner.Wait)
@@ -427,7 +427,7 @@ func TestNotifyQuiet(t *testing.T) {
 
 	t.Run("cancelled plan posts nothing", func(t *testing.T) {
 		mailer := &fakeMailer{}
-		runner := New(ctx, st, dataDir)
+		runner := mustNew(t, ctx, st, dataDir)
 		runner.Log = log.New(io.Discard, "", 0)
 		runner.Mailer = mailer
 		t.Cleanup(runner.Wait)
@@ -457,7 +457,7 @@ func TestNotifyQuiet(t *testing.T) {
 
 	t.Run("cancelled apply posts nothing", func(t *testing.T) {
 		mailer := &fakeMailer{}
-		runner := New(ctx, st, dataDir)
+		runner := mustNew(t, ctx, st, dataDir)
 		runner.Log = log.New(io.Discard, "", 0)
 		runner.Mailer = mailer
 		t.Cleanup(runner.Wait)
@@ -502,7 +502,7 @@ func TestNotifyQuiet(t *testing.T) {
 			t.Run(kind, func(t *testing.T) {
 				mailer := &fakeMailer{}
 				runCtx, cancelRunner := context.WithCancel(ctx)
-				runner := New(runCtx, st, dataDir)
+				runner := mustNew(t, runCtx, st, dataDir)
 				runner.Log = log.New(io.Discard, "", 0)
 				runner.Mailer = mailer
 				t.Cleanup(func() {

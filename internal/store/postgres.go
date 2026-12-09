@@ -266,7 +266,7 @@ func openPostgres(dsn string) (*Store, error) {
 	// fits beside it.
 	sqlDB.SetMaxOpenConns(10)
 	sqlDB.SetMaxIdleConns(10)
-	s := &Store{db: &db{DB: sqlDB, pg: true}}
+	s := &Store{db: &db{DB: sqlDB, pg: true}, instance: Token(8)}
 	// A database that doesn't answer fails start, rather than hanging it.
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 	defer cancel()

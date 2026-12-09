@@ -64,7 +64,10 @@ func TestTwoInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { stB.Close() })
-	runnerB := run.New(ctx, stB, t.TempDir())
+	runnerB, err := run.New(ctx, stB, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Schedule watches for cancels asked for on the other instance.
 	scheduled := make(chan struct{}, 2)
 	go func() { a.runner.Schedule(ctx); scheduled <- struct{}{} }()

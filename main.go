@@ -533,6 +533,13 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 	if err := os.MkdirAll(data, 0o700); err != nil {
 		return err
 	}
+	// Before Reap, which takes every unfinished run on SQLite for one a
+	// crash left.
+	lock, err := lockData(data)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	st, err := store.Open(dsn)
 	if err != nil {
 		return err
@@ -608,7 +615,10 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 			return err
 		}
 	}
-	runner := run.New(ctx, st, data)
+	runner, err := run.New(ctx, st, data)
+	if err != nil {
+		return err
+	}
 	runner.PublicURL = publicURL
 	runner.Retention = retention
 	runner.Sandbox = sandboxed
@@ -639,6 +649,7 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 	}
 	<-scheduled   // so no drift check starts after Wait
 	runner.Wait() // conn3x got the interrupt too; let it release its locks
+	runner.Leave()
 	return nil
 }
 

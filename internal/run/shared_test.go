@@ -17,9 +17,10 @@ import (
 	"github.com/conn3xorg/conn3x-ui/internal/store"
 )
 
-// sharedStore is a schema of its own in the PostgreSQL database
-// CONN3X_UI_TEST_POSTGRES names, skipping the test without one.
-func sharedStore(t *testing.T) *store.Store {
+// sharedStores are n stores, as n instances would open, on a schema of its
+// own in the PostgreSQL database CONN3X_UI_TEST_POSTGRES names, skipping
+// the test without one.
+func sharedStores(t *testing.T, n int) []*store.Store {
 	t.Helper()
 	dsn := os.Getenv("CONN3X_UI_TEST_POSTGRES")
 	if dsn == "" {
@@ -41,12 +42,25 @@ func sharedStore(t *testing.T) *store.Store {
 	q := u.Query()
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
-	st, err := store.Open(u.String())
+	var out []*store.Store
+	for range n {
+		st, err := store.Open(u.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		out = append(out, st)
+	}
+	return out
+}
+
+func mustNew(t *testing.T, ctx context.Context, st *store.Store, dataDir string) *Runner {
+	t.Helper()
+	r, err := New(ctx, st, dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.Close() })
-	return st
+	return r
 }
 
 func shortLeases(t *testing.T) {
@@ -58,11 +72,12 @@ func shortLeases(t *testing.T) {
 // Two instances on one database: a project runs on one at a time, one
 // starts scheduled checks, and a lease another takes stops the run.
 func TestProjectLease(t *testing.T) {
-	st := sharedStore(t)
+	sts := sharedStores(t, 2)
+	st := sts[0]
 	shortLeases(t)
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	a, b := New(ctx, st, t.TempDir()), New(ctx, st, t.TempDir())
+	a, b := mustNew(t, ctx, st, t.TempDir()), mustNew(t, ctx, sts[1], t.TempDir())
 
 	releaseA, err := a.hold(ctx, 1, 7, func(error) { t.Error("a's lease was lost") })
 	if err != nil {
@@ -115,11 +130,12 @@ func TestProjectLease(t *testing.T) {
 
 // A cancel asked for on one instance stops the run on another.
 func TestCancelOnAnotherInstance(t *testing.T) {
-	st := sharedStore(t)
+	sts := sharedStores(t, 2)
+	st := sts[0]
 	shortLeases(t)
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	a, b := New(ctx, st, t.TempDir()), New(ctx, st, t.TempDir())
+	a, b := mustNew(t, ctx, st, t.TempDir()), mustNew(t, ctx, sts[1], t.TempDir())
 	pid, err := st.CreateProject(ctx, store.Project{Name: "web", GitURL: "https://example.com/r.git", GitRef: "main", Path: ".", Conn3xPath: "conn3x"})
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +177,7 @@ func TestLeaseRenewalFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	r := New(context.Background(), st, t.TempDir())
+	r := mustNew(t, context.Background(), st, t.TempDir())
 	hang := make(chan struct{})
 	defer close(hang)
 	for name, renew := range map[string]func(context.Context) (bool, error){
@@ -228,22 +244,20 @@ func TestReadRunWritten(t *testing.T) {
 // Cancel ends a stopped instance's run itself, as nobody else would; and
 // a run ended while it waited for its project doesn't run once it gets it.
 func TestReap(t *testing.T) {
-	st := sharedStore(t)
+	sts := sharedStores(t, 3)
+	st, gone := sts[0], sts[2] // gone has no runner, as if it had stopped
 	shortLeases(t)
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	a, b := New(ctx, st, t.TempDir()), New(ctx, st, t.TempDir())
+	a, b := mustNew(t, ctx, st, t.TempDir()), mustNew(t, ctx, sts[1], t.TempDir())
 	p := store.Project{Name: "web", GitURL: "https://example.com/r.git", GitRef: "main", Path: ".", Conn3xPath: "conn3x"}
 	var err error
 	if p.ID, err = st.CreateProject(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	run := func(instance string, start bool) int64 {
+	run := func(on *store.Store, start bool) int64 {
 		t.Helper()
-		id, err := st.CreateRun(ctx, p.ID, store.KindDrift, 0)
-		if err == nil {
-			err = st.SetRunInstance(ctx, id, instance)
-		}
+		id, err := on.CreateRun(ctx, p.ID, store.KindDrift, 0)
 		if err == nil && start {
 			_, err = st.StartRun(ctx, id)
 		}
@@ -261,17 +275,17 @@ func TestReap(t *testing.T) {
 		return r
 	}
 
-	live, gone := run(a.instance, false), run("gone", true)
+	live, dead := run(st, false), run(gone, true)
 	time.Sleep(runLease / 4) // a few of a's renewals
 	b.Reap(ctx)
-	if r := status(gone); r.Status != store.StatusFailed || r.Error != ErrInstanceStopped.Error() {
+	if r := status(dead); r.Status != store.StatusFailed || r.Error != ErrInstanceStopped.Error() {
 		t.Errorf("stopped instance's run: %s %q", r.Status, r.Error)
 	}
 	if r := status(live); r.Status != store.StatusQueued {
 		t.Errorf("live instance's run: %s", r.Status)
 	}
 
-	orphan := run("gone", false)
+	orphan := run(gone, false)
 	if err := b.Cancel(orphan); err != nil {
 		t.Fatal(err)
 	}
@@ -316,5 +330,32 @@ func TestReap(t *testing.T) {
 	}
 	if ok, _ := st.Lease(ctx, lease, "next", time.Hour); !ok {
 		t.Error("the ended run kept its project's lease")
+	}
+}
+
+// An instance that can't take its own lease doesn't start, as the others
+// would end its runs; once it leaves, its lease is free.
+func TestInstanceLease(t *testing.T) {
+	sts := sharedStores(t, 1)
+	st := sts[0]
+	shortLeases(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	name := "instance " + st.Instance()
+	if ok, err := st.Lease(ctx, name, "thief", time.Hour); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if _, err := New(ctx, st, t.TempDir()); err == nil {
+		t.Fatal("started without its lease")
+	}
+	st.Release(ctx, name, "thief")
+	r := mustNew(t, ctx, st, t.TempDir())
+	if ok, _ := st.Lease(ctx, name, "next", time.Hour); ok {
+		t.Fatal("its lease wasn't taken")
+	}
+	stop()
+	r.Leave()
+	if ok, _ := st.Lease(context.Background(), name, "next", time.Hour); !ok {
+		t.Error("its lease stayed after it left")
 	}
 }

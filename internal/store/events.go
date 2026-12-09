@@ -225,8 +225,8 @@ type EventInput struct {
 // event's body and what the run takes from it, and returns its ID.
 func (s *Store) CreateEventRun(ctx context.Context, rule EventRule, body string, in EventInput) (int64, error) {
 	var id int64
-	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_at, event_rule_id, event_rule_name, event_body, event_limit, event_env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-		rule.ProjectID, KindDrift, StatusQueued, now(), rule.ID, rule.Name, text(body), text(in.Limit), text(strings.Join(in.Env, "\n"))).Scan(&id)
+	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_at, event_rule_id, event_rule_name, event_body, event_limit, event_env, instance) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+		rule.ProjectID, KindDrift, StatusQueued, now(), rule.ID, rule.Name, text(body), text(in.Limit), text(strings.Join(in.Env, "\n")), s.instance).Scan(&id)
 	return id, err
 }
 

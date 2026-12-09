@@ -311,7 +311,13 @@ type Store struct {
 	// aead seals credentials; nil until SetKey.
 	aead     cipher.AEAD
 	appendMu sync.Mutex
+	// instance names this process on the database. Every run it creates
+	// carries it, so EndOrphans can tell when nobody is running the run.
+	instance string
 }
+
+// Instance is the name every run this store creates carries.
+func (s *Store) Instance() string { return s.instance }
 
 // Open opens or creates the SQLite database at path, or the PostgreSQL
 // one when path is a postgres:// URL, and brings its schema up to date.
@@ -326,7 +332,7 @@ func Open(path string) (*Store, error) {
 	// One connection: SQLite serialises writers anyway, and this keeps a
 	// write from ever seeing SQLITE_BUSY from our own reads.
 	sqlDB.SetMaxOpenConns(1)
-	s := &Store{db: &db{DB: sqlDB}}
+	s := &Store{db: &db{DB: sqlDB}, instance: Token(8)}
 	if err := s.migrate(); err != nil {
 		sqlDB.Close()
 		return nil, err
@@ -606,8 +612,8 @@ func (s *Store) CreateRun(ctx context.Context, projectID int64, kind string, use
 // where an event's variables are so RunEventInput hands them to the run.
 func (s *Store) CreateRunEnv(ctx context.Context, projectID int64, kind string, userID int64, env []string) (int64, error) {
 	var id int64
-	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, by_schedule, event_env) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
-		projectID, kind, StatusQueued, sql.NullInt64{Int64: userID, Valid: userID != 0}, now(), userID == 0, strings.Join(env, "\n")).Scan(&id)
+	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, by_schedule, event_env, instance) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+		projectID, kind, StatusQueued, sql.NullInt64{Int64: userID, Valid: userID != 0}, now(), userID == 0, strings.Join(env, "\n"), s.instance).Scan(&id)
 	return id, err
 }
 
@@ -637,8 +643,8 @@ func (s *Store) CreateScheduledDrift(ctx context.Context, projectID int64) (int6
 		return 0, ErrNotApplicable
 	}
 	var id int64
-	if err := tx.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_at, by_schedule) VALUES (?, ?, ?, ?, ?) RETURNING id",
-		projectID, KindDrift, StatusQueued, now(), true).Scan(&id); err != nil {
+	if err := tx.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_at, by_schedule, instance) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+		projectID, KindDrift, StatusQueued, now(), true, s.instance).Scan(&id); err != nil {
 		return 0, err
 	}
 	return id, tx.Commit()
@@ -667,8 +673,8 @@ func (s *Store) CreateApply(ctx context.Context, planID, userID int64) (int64, e
 	t := now()
 	user := sql.NullInt64{Int64: userID, Valid: userID != 0}
 	var id int64
-	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, plan_run_id, approved_by, approved_at, by_schedule) "+
-		"SELECT p.project_id, ?, ?, CAST(? AS BIGINT), ?, p.id, CAST(? AS BIGINT), ?, CAST(? AS INTEGER) "+applicable+" RETURNING id", KindApply, StatusQueued, user, t, user, t, userID == 0, planID).Scan(&id)
+	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, plan_run_id, approved_by, approved_at, by_schedule, instance) "+
+		"SELECT p.project_id, ?, ?, CAST(? AS BIGINT), ?, p.id, CAST(? AS BIGINT), ?, CAST(? AS INTEGER), CAST(? AS TEXT) "+applicable+" RETURNING id", KindApply, StatusQueued, user, t, user, t, userID == 0, s.instance, planID).Scan(&id)
 	// On PostgreSQL two approvers at once can both pass the check; its
 	// unique runs_plan refuses the second.
 	if errors.Is(err, sql.ErrNoRows) || IsDuplicate(err) {
@@ -686,12 +692,6 @@ func (s *Store) StartRun(ctx context.Context, id int64) (bool, error) {
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
-}
-
-// SetRunInstance records which instance runs the run, for EndOrphans.
-func (s *Store) SetRunInstance(ctx context.Context, id int64, instance string) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE runs SET instance=? WHERE id=?", instance, id)
-	return err
 }
 
 // SetRunCommit records what the run checked out.

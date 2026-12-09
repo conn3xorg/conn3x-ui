@@ -39,20 +39,30 @@ func projectLease(projectID int64) string { return fmt.Sprintf("project %d", pro
 
 // beat keeps this instance's own lease, "instance" and its name, while
 // r.ctx lasts, so the others know its runs, queued ones included, have
-// somebody running them. It takes it before it returns, before any run.
-func (r *Runner) beat() {
+// somebody running them. It takes it before it returns, before any run,
+// trying three times, and fails if it can't.
+func (r *Runner) beat() error {
 	if !r.Store.Shared() {
-		return
+		return nil
 	}
 	name, lease := "instance "+r.instance, runLease
-	renew := func() {
+	renew := func() error {
 		ctx, cancel := context.WithTimeout(r.ctx, lease/12)
 		defer cancel()
-		if _, err := r.Store.Lease(ctx, name, r.instance, lease); err != nil && r.ctx.Err() == nil {
-			r.Log.Printf("instance lease: %v", err)
+		ok, err := r.Store.Lease(ctx, name, r.instance, lease)
+		if err == nil && !ok {
+			err = errors.New("another instance has its name")
 		}
+		return err
 	}
-	renew()
+	err := renew()
+	for try := 1; err != nil && try < 3 && r.ctx.Err() == nil; try++ {
+		time.Sleep(leaseWait)
+		err = renew()
+	}
+	if err != nil {
+		return fmt.Errorf("this instance's lease: %w", err)
+	}
 	go func() {
 		t := time.NewTicker(lease / 8)
 		defer t.Stop()
@@ -61,10 +71,22 @@ func (r *Runner) beat() {
 			case <-r.ctx.Done():
 				return
 			case <-t.C:
-				renew()
+				if err := renew(); err != nil && r.ctx.Err() == nil {
+					r.Log.Printf("instance lease: %v", err)
+				}
 			}
 		}
 	}()
+	return nil
+}
+
+// Leave gives up this instance's lease, once its runs have finished.
+func (r *Runner) Leave() {
+	if r.Store.Shared() {
+		if err := r.Store.Release(context.Background(), "instance "+r.instance, r.instance); err != nil {
+			r.Log.Printf("instance lease: %v", err)
+		}
+	}
 }
 
 // Reap fails the queued and running runs whose instance stopped, by a

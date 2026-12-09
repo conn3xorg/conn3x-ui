@@ -75,16 +75,20 @@ type Runner struct {
 	// facts per host are kept for good.
 	Retention time.Duration
 	// instance names this runner in the leases it holds when other
-	// instances share the database.
+	// instances share the database: its store's, which its runs carry.
 	instance string
 }
 
 // New makes a Runner. Cancelling ctx interrupts every running conn3x.
-func New(ctx context.Context, st *store.Store, dataDir string) *Runner {
+// When other instances share the database, it fails if it can't take this
+// instance's lease, as they'd then end its runs.
+func New(ctx context.Context, st *store.Store, dataDir string) (*Runner, error) {
 	r := &Runner{Store: st, DataDir: dataDir, Log: log.Default(), ctx: ctx,
-		locks: map[int64]*sync.Mutex{}, subs: map[int64]map[chan Line]struct{}{}, cancels: map[int64]context.CancelCauseFunc{}, hide: map[int64]*strings.Replacer{}, splayed: map[int64]time.Time{}, Retention: 90 * 24 * time.Hour, instance: store.Token(8)}
-	r.beat()
-	return r
+		locks: map[int64]*sync.Mutex{}, subs: map[int64]map[chan Line]struct{}{}, cancels: map[int64]context.CancelCauseFunc{}, hide: map[int64]*strings.Replacer{}, splayed: map[int64]time.Time{}, Retention: 90 * 24 * time.Hour, instance: st.Instance()}
+	if err := r.beat(); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 // Wait blocks until every run has finished.
@@ -366,9 +370,6 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 		cancel(nil)
 	}()
 	bg := context.Background()
-	if err := r.Store.SetRunInstance(bg, id, r.instance); err != nil {
-		r.Log.Printf("run %d: %v", id, err)
-	}
 	m := r.lock(p.ID)
 	m.Lock()
 	defer m.Unlock()

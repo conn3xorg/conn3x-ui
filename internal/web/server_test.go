@@ -394,7 +394,10 @@ func setup(t *testing.T) env {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	runner := run.New(ctx, st, data)
+	runner, err := run.New(ctx, st, data)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { cancel(); runner.Wait() })
 	h := New(st, runner)
 	srv := httptest.NewServer(h)

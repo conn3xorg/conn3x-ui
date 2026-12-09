@@ -299,10 +299,10 @@ func TestEndOrphans(t *testing.T) {
 	pid, _ := s.CreateProject(ctx, Project{Name: "web", GitURL: "https://example.com/r.git", GitRef: "main", Path: ".", Conn3xPath: "conn3x"})
 	run := func(instance string, start bool) int64 {
 		t.Helper()
+		own := s.instance
+		s.instance = instance // as a store that instance opened would
 		id, err := s.CreateRun(ctx, pid, KindDrift, 0)
-		if err == nil && instance != "" {
-			err = s.SetRunInstance(ctx, id, instance)
-		}
+		s.instance = own
 		if err == nil && start {
 			_, err = s.StartRun(ctx, id)
 		}
@@ -352,7 +352,8 @@ func TestEndOrphans(t *testing.T) {
 		return
 	}
 
-	unclaimed := run("", false)       // between CreateRun and SetRunInstance
+	older := run("", true)            // made by a release before runs had an instance
+	lost := run(lostInstance, true)   // unfinished when the migration ran
 	alive := run("alive", false)      // its instance holds its own lease
 	waiting := run("waiting", false)  // took the project's lease, not yet started
 	crashed := run("crashed", true)   // nobody holds anything
@@ -368,7 +369,9 @@ func TestEndOrphans(t *testing.T) {
 	if len(ended) != 3 || !isEnded(crashed) || !isEnded(stolen) || !isEnded(cancelled) {
 		t.Errorf("ended %v", ended)
 	}
-	for _, id := range []int64{unclaimed, alive, waiting, done} {
+	// The project's lease covers older and lost, whoever has it: an older
+	// release may still be running them.
+	for _, id := range []int64{older, lost, alive, waiting, done} {
 		if isEnded(id) {
 			t.Errorf("run %d ended", id)
 		}
@@ -386,6 +389,9 @@ func TestEndOrphans(t *testing.T) {
 	if ended := end(waiting); len(ended) != 1 || !isEnded(waiting) {
 		t.Errorf("ended %v", ended)
 	}
+	if ended := end(0); len(ended) != 2 || !isEnded(older) || !isEnded(lost) {
+		t.Errorf("without the project's lease, ended %v", ended)
+	}
 	if ok, err := s.StartRun(ctx, waiting); ok || err != nil {
 		t.Errorf("an ended run started: %v %v", ok, err)
 	}
@@ -397,5 +403,49 @@ func TestEndOrphans(t *testing.T) {
 	}
 	if ended := end(0); len(ended) != 0 {
 		t.Errorf("ended %v", ended)
+	}
+}
+
+// The last line finds a free seq while a stalled instance still writes
+// the run's lines, and a stopped instance's expired lease is removed.
+func TestEndOrphansWhileWritten(t *testing.T) {
+	s := openShared(t)
+	ctx := context.Background()
+	pid, _ := s.CreateProject(ctx, Project{Name: "web", GitURL: "https://example.com/r.git", GitRef: "main", Path: ".", Conn3xPath: "conn3x"})
+	s.instance = "stalled"
+	id, _ := s.CreateRun(ctx, pid, KindDrift, 0)
+	if ok, err := s.Lease(ctx, "instance stalled", "stalled", time.Millisecond); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	stop, written := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(written)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// Not AppendEvent: the stalled instance's lock isn't this one's.
+			s.db.ExecContext(ctx, "INSERT INTO run_events (run_id, seq, line) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?)", id, id, []byte("{}"))
+			time.Sleep(100 * time.Microsecond)
+		}
+	}()
+	time.Sleep(20 * time.Millisecond)
+	ended, err := s.EndOrphans(ctx, 0, StatusFailed, "gone", []byte(`{"last":true}`))
+	close(stop)
+	<-written
+	if err != nil || len(ended) != 1 {
+		t.Fatalf("ended %v: %v", ended, err)
+	}
+	lines, _, _ := s.Events(ctx, id)
+	if !bytes.Contains(bytes.Join(lines, nil), []byte(`{"last":true}`)) {
+		t.Error("the last line is missing")
+	}
+	var n int
+	s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM leases WHERE name = 'instance stalled'").Scan(&n)
+	if n != 0 {
+		t.Error("the stopped instance's lease stays")
 	}
 }

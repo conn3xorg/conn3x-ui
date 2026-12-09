@@ -77,7 +77,9 @@ go build -o conn3x-ui .
 
 The first start creates an `admin` account and prints its password to the log, once. Sign in at <http://127.0.0.1:8080>, add a project, press Plan. Then make everyone else an account under [Users](#users-and-roles).
 
-`-data` is where the SQLite database and each run's saved plan live. Back it up like any other file. The database can live in [PostgreSQL](#postgresql-instead-of-sqlite) instead.
+`-data` is where the SQLite database and each run's saved plan live. Back it up like any other file. The database can live in [PostgreSQL](#postgresql-instead-of-sqlite) instead. Only one `serve` can use a `-data` at a time: a second one stops at start and says so.
+
+If the UI is killed or crashes mid-run, the next start fails whatever runs it left queued or running, with "the instance running this stopped before it finished" at the end of their output, so the project's drift checks carry on.
 
 Credentials need a key. Without one the UI runs, but won't save or use them:
 
@@ -202,8 +204,9 @@ Put two or more instances behind a load balancer, each with its own `-data`, the
 - **One run per project.** Before a run starts, its instance takes the project's lease and renews it while the run goes on, so two instances never run the same project at once: the second run waits, and says so in its output. An instance that can't renew a lease for 60 seconds stops its run, which leaves Conn3x 30 seconds to stop after the interrupt and 30 more to spare before the 2-minute lease runs out and another instance could start.
 - **Live output and Cancel** work from any instance. Each reads a run's output from the database as it's written, about once a second, and a Cancel pressed on one reaches the instance running the run within a couple of seconds.
 - **Saved plans and apply reports** are kept in the database, sealed with the credentials key when there is one, since a plan holds whatever the state holds. Run without a key and the UI warns at start. With a key, a plan kept unsealed, from before there was a key, is refused: plan again, or run `rotate-key`, which seals it. `rotate-key` re-seals the rest, and removes any it can't open rather than fail, recording how many in the audit log; stop every instance before running it. A plan or report bigger than 64 MB, or that isn't a plain file, fails the run. Any instance can apply a plan another made.
+- **An instance that dies** (a crash, `kill -9`, its host gone) doesn't leave its runs hanging. Each instance renews a lease of its own every 15 seconds. Once that lease and the project's have both run out, the instance starting scheduled checks fails the dead instance's queued and running runs at its next check, within about three minutes, and the project's schedule carries on. Cancel on such a run ends it at once, as no instance is left to hear the request.
 
-A run whose instance dies while it runs stays marked running, as it would with one instance, and its project's lease runs out two minutes later so the project can run again.
+**Upgrading to this release** while older instances still run: runs that were queued or running when the schema changed, and runs an older instance starts afterwards, have no live instance on record. While any instance holds their project's lease they're left alone, but an older instance's run waiting for its project, with nobody holding the lease, can be failed under it. Stop every instance, upgrade, then start them again.
 
 Listening on anything other than localhost? Put TLS in front. The session cookie is marked Secure off localhost, so plain http to another machine won't sign you in.
 
