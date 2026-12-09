@@ -137,14 +137,37 @@ mv conn3x-ui.key.new conn3x-ui.key
 
 SQLite is the default, and for one instance it's enough. Speed isn't a reason to switch: a store filled as 2,000 hosts would fill it over 90 days, 1.8 million step results, answers each fleet query in well under a second ([conn3x-ui#72](https://github.com/conn3xorg/conn3x-ui/pull/72)). Switch when you want the database somewhere else: a managed PostgreSQL with its own backups and point-in-time restore.
 
-Give it a database owned by the user it signs in as, then pass the URL in a file or in `CONN3X_UI_DATABASE`:
+Make two roles, both with passwords: an owner that creates and migrates the schema, and the role the UI runs as. A run shares the UI's host and its network, which it needs for SSH, so it can reach the database too: never let either role in on `trust` or `peer` auth, or a run signs in as it. A password the runs can't read, or a client certificate they can't, is what keeps them out.
+
+```sql
+CREATE ROLE conn3x_ui_owner LOGIN PASSWORD '...';
+CREATE ROLE conn3x_ui LOGIN PASSWORD '...';
+CREATE DATABASE conn3x_ui OWNER conn3x_ui_owner;
+\c conn3x_ui
+ALTER SCHEMA public OWNER TO conn3x_ui_owner;
+```
+
+Start the UI once with the owner's URL, which creates the schema and the `admin` account, then stop it and give the UI's role what it needs, without the right to change the audit log:
+
+```sql
+GRANT USAGE ON SCHEMA public TO conn3x_ui;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO conn3x_ui;
+REVOKE UPDATE, DELETE ON audit FROM conn3x_ui;
+ALTER DEFAULT PRIVILEGES FOR ROLE conn3x_ui_owner IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO conn3x_ui;
+```
+
+From then on, pass the UI's own URL in a file or in `CONN3X_UI_DATABASE`:
 
 ```sh
 (umask 077; echo 'postgres://conn3x_ui:PASSWORD@db.example.com/conn3x_ui?sslmode=verify-full' > conn3x-ui.database)
 ./conn3x-ui serve -listen 127.0.0.1:8080 -data ./data -database-file conn3x-ui.database -key-file conn3x-ui.key
 ```
 
-`-database URL` works too, but only for a URL without a password, such as one that signs in with a client certificate: any process on the host can read a command line. The UI takes `CONN3X_UI_DATABASE` out of its environment once it's read, so no run inherits it, and it never logs or shows the URL. `PGPASSWORD` gets no such care: every run would inherit it. The first start creates the schema, and a later release migrates it at start; two instances starting at once take turns. It's tested on PostgreSQL 17, and needs 12 or later built with ICU, as the official images are.
+When a later release adds to the schema, the UI's role can't, and start stops with `permission denied`: start that release once with the owner's URL, as the first time. Two instances starting at once take turns to migrate.
+
+The audit log's triggers refuse every change and delete, but they're the owner's: the owner can disable them, so keep its password away from the UI's host. On PostgreSQL an entry's ID can skip numbers, since a failed write still uses one up; an export picks up after the last ID it read either way.
+
+`-database URL` takes only a URL with no password in it, such as one that signs in with a client certificate, since any process on the host can read a command line. The UI takes `CONN3X_UI_DATABASE` out of its environment once it's read, so no run inherits it, and it never logs or shows the URL. `PGPASSWORD` gets no such care: every run would inherit it. At start the UI warns when the URL has no password, passfile or client certificate, and when it names another host without `sslmode=verify-full` or `verify-ca`, since anyone in between could then read or change what it sends. It opens at most 10 connections, and gives up after 30 seconds when the database doesn't answer. It's tested on PostgreSQL 17, and needs 12 or later built with ICU, as the official images are.
 
 `-data` is still needed, for each run's saved plan and credentials, and `rotate-key` takes the same `-database-file`. A new database starts empty: nothing copies an existing SQLite store into it yet.
 
