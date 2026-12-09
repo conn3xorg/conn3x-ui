@@ -150,11 +150,7 @@ func metricsScale(t *testing.T, runs int) {
 // out runs that never started or haven't finished.
 func TestRunCounts(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "ui.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := open(t)
 	pid, _ := s.CreateProject(ctx, Project{Name: "web", GitURL: "https://example.invalid/web.git", Path: "."})
 	for _, r := range []struct{ status, started, finished string }{
 		{StatusSucceeded, "2026-12-01T10:00:00Z", "2026-12-01T10:01:30Z"},
@@ -186,11 +182,18 @@ const recountQuery = `SELECT p.name, r.kind, r.status, COUNT(*),
 	COUNT(r.started_at IS NOT NULL AND r.finished_at IS NOT NULL OR NULL),
 	COALESCE(SUM(unixepoch(r.finished_at) - unixepoch(r.started_at)), 0)
 	FROM runs r JOIN projects p ON p.id = r.project_id
-	GROUP BY r.project_id, r.kind, r.status ORDER BY r.project_id, r.kind, r.status`
+	GROUP BY r.project_id, p.name, r.kind, r.status ORDER BY r.project_id, r.kind, r.status`
 
-func recount(t *testing.T, db *sql.DB) string {
+func recount(t *testing.T, db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, pg bool) string {
 	t.Helper()
-	rows, err := db.Query(recountQuery)
+	query := recountQuery
+	if pg {
+		query = strings.ReplaceAll(strings.ReplaceAll(query, "unixepoch(r.finished_at)", "extract(epoch FROM r.finished_at::timestamptz)::bigint"),
+			"unixepoch(r.started_at)", "extract(epoch FROM r.started_at::timestamptz)::bigint")
+	}
+	rows, err := db.Query(query)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,18 +213,14 @@ func recount(t *testing.T, db *sql.DB) string {
 // finished, moved by hand, deleted, and its project deleted.
 func TestRunCountsMaintained(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "ui.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := open(t)
 	check := func(step string) {
 		t.Helper()
 		got, err := s.RunCounts(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := recount(t, s.db); fmt.Sprint(got) != want {
+		if want := recount(t, s.db, s.db.pg); fmt.Sprint(got) != want {
 			t.Errorf("after %s:\ngot  %+v\nwant %s", step, got, want)
 		}
 	}
@@ -293,7 +292,7 @@ func TestRunCountsSeed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	want := recount(t, db)
+	want := recount(t, db, false)
 	db.Close()
 	s, err := Open(path)
 	if err != nil {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 // Package store keeps projects, runs, users, roles, sessions, credentials
-// and the audit log in one SQLite file.
+// and the audit log in one SQLite file, or in a PostgreSQL database.
 package store
 
 import (
@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -296,24 +297,28 @@ var migrations = []string{
 
 // Store is the database.
 type Store struct {
-	db *sql.DB
+	db *db
 	// aead seals credentials; nil until SetKey.
-	aead cipher.AEAD
+	aead     cipher.AEAD
+	appendMu sync.Mutex
 }
 
-// Open opens or creates the database at path and brings its schema up to
-// date.
+// Open opens or creates the SQLite database at path, or the PostgreSQL
+// one when path is a postgres:// URL, and brings its schema up to date.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
+	if IsPostgres(path) {
+		return openPostgres(path)
+	}
+	sqlDB, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
 	// One connection: SQLite serialises writers anyway, and this keeps a
 	// write from ever seeing SQLITE_BUSY from our own reads.
-	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	sqlDB.SetMaxOpenConns(1)
+	s := &Store{db: &db{DB: sqlDB}}
 	if err := s.migrate(); err != nil {
-		db.Close()
+		sqlDB.Close()
 		return nil, err
 	}
 	return s, nil
@@ -429,12 +434,10 @@ func (s *Store) CreateProject(ctx context.Context, p Project) (int64, error) {
 	if p.ScheduleMode == "" {
 		p.ScheduleMode = ModeReport
 	}
-	res, err := s.db.ExecContext(ctx, "INSERT INTO projects ("+projectCols+") VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.ScheduleRunsHandlers, p.SplayMinutes, p.NotifyEmail, p.PlanVars, t, t)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	var id int64
+	err := s.db.QueryRowContext(ctx, "INSERT INTO projects ("+strings.TrimPrefix(projectCols, "id, ")+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+		p.Name, p.GitURL, p.GitRef, p.Path, p.Conn3xPath, p.Env, p.Schedule, p.WebhookURL, p.SelfApply, p.ScheduleMode, p.MaxChanges, p.ScheduleRunsHandlers, p.SplayMinutes, p.NotifyEmail, p.PlanVars, t, t).Scan(&id)
+	return id, err
 }
 
 // UpdateProject saves p's fields over the project with p.ID.
@@ -592,12 +595,10 @@ func (s *Store) CreateRun(ctx context.Context, projectID int64, kind string, use
 // CreateRunEnv is CreateRun with env, NAME=value entries the run gets, kept
 // where an event's variables are so RunEventInput hands them to the run.
 func (s *Store) CreateRunEnv(ctx context.Context, projectID int64, kind string, userID int64, env []string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, by_schedule, event_env) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		projectID, kind, StatusQueued, sql.NullInt64{Int64: userID, Valid: userID != 0}, now(), userID == 0, strings.Join(env, "\n"))
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	var id int64
+	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, by_schedule, event_env) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+		projectID, kind, StatusQueued, sql.NullInt64{Int64: userID, Valid: userID != 0}, now(), userID == 0, strings.Join(env, "\n")).Scan(&id)
+	return id, err
 }
 
 // ErrNotApplicable is a plan that can't be applied: it hasn't succeeded,
@@ -622,15 +623,15 @@ func (s *Store) Applicable(ctx context.Context, planID int64) (bool, error) {
 func (s *Store) CreateApply(ctx context.Context, planID, userID int64) (int64, error) {
 	t := now()
 	user := sql.NullInt64{Int64: userID, Valid: userID != 0}
-	res, err := s.db.ExecContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, plan_run_id, approved_by, approved_at, by_schedule) "+
-		"SELECT p.project_id, ?, ?, ?, ?, p.id, ?, ?, ? "+applicable, KindApply, StatusQueued, user, t, user, t, userID == 0, planID)
-	if err != nil {
-		return 0, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	var id int64
+	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_by, created_at, plan_run_id, approved_by, approved_at, by_schedule) "+
+		"SELECT p.project_id, ?, ?, CAST(? AS BIGINT), ?, p.id, CAST(? AS BIGINT), ?, CAST(? AS INTEGER) "+applicable+" RETURNING id", KindApply, StatusQueued, user, t, user, t, userID == 0, planID).Scan(&id)
+	// On PostgreSQL two approvers at once can both pass the check; its
+	// unique runs_plan refuses the second.
+	if errors.Is(err, sql.ErrNoRows) || IsDuplicate(err) {
 		return 0, ErrNotApplicable
 	}
-	return res.LastInsertId()
+	return id, err
 }
 
 // StartRun marks a run running.
@@ -748,6 +749,12 @@ func (s *Store) History(ctx context.Context, f Filter, limit, offset int) ([]Run
 // AppendEvent stores one raw line of a run's stream and returns its seq,
 // counting from 1.
 func (s *Store) AppendEvent(ctx context.Context, runID int64, line []byte) (int64, error) {
+	// A run's stdout and stderr append at once. SQLite's one connection
+	// takes them in turn; PostgreSQL's several would pick the same seq.
+	// shortcut: one lock for every run's lines, in this process; fine while
+	// only the instance running a run writes its lines.
+	s.appendMu.Lock()
+	defer s.appendMu.Unlock()
 	var seq int64
 	err := s.db.QueryRowContext(ctx,
 		"INSERT INTO run_events (run_id, seq, line) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM run_events WHERE run_id = ?), ?) RETURNING seq",
@@ -1047,12 +1054,10 @@ func matches(hash, password string) bool {
 // CreateUser adds a user with a password. They aren't an admin and have no
 // role on any project until given one.
 func (s *Store) CreateUser(ctx context.Context, name, password string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, "INSERT INTO users (name, password_hash, created_at) VALUES (?, ?, ?)",
-		name, hashPassword(password, Token(16)), now())
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	var id int64
+	err := s.db.QueryRowContext(ctx, "INSERT INTO users (name, password_hash, created_at) VALUES (?, ?, ?) RETURNING id",
+		name, hashPassword(password, Token(16)), now()).Scan(&id)
+	return id, err
 }
 
 // SetUser makes a user an admin or not, and disabled or not. Disabling
@@ -1181,12 +1186,10 @@ func (s *Store) OIDCUser(ctx context.Context, issuer, subject string) (User, err
 // CreateOIDCUser adds a user who signs in with OIDC as issuer and subject.
 // Like CreateUser, they aren't an admin and have no role on any project.
 func (s *Store) CreateOIDCUser(ctx context.Context, name, issuer, subject string) (int64, error) {
-	res, err := s.db.ExecContext(ctx, "INSERT INTO users (name, password_hash, created_at, oidc_issuer, oidc_subject) VALUES (?, '', ?, ?, ?)",
-		name, now(), issuer, subject)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	var id int64
+	err := s.db.QueryRowContext(ctx, "INSERT INTO users (name, password_hash, created_at, oidc_issuer, oidc_subject) VALUES (?, '', ?, ?, ?) RETURNING id",
+		name, now(), issuer, subject).Scan(&id)
+	return id, err
 }
 
 // EndPasswordSessions ends every session of a user with no OIDC link,

@@ -44,24 +44,32 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "rotate-key" {
 		fs := flag.NewFlagSet("rotate-key", flag.ExitOnError)
 		data := fs.String("data", "data", "directory with the database")
+		var db databaseSource
+		db.flags(fs)
 		var oldKey, newKey keySource
 		fs.StringVar(&oldKey.file, "old-key-file", "", "file with the key the credentials are sealed with now; or set "+keyEnv)
 		fs.StringVar(&oldKey.command, "old-key-command", "", "command that prints that key, such as a KMS decrypt, in place of -old-key-file")
 		fs.StringVar(&newKey.file, "new-key-file", "", "file with the key to seal them with from now on; or set "+newKeyEnv)
 		fs.StringVar(&newKey.command, "new-key-command", "", "command that prints the new key, in place of -new-key-file")
 		fs.Parse(os.Args[2:])
-		if err := rotateKey(*data, oldKey, newKey); err != nil {
+		dsn, err := db.dsn(*data)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := rotateKey(dsn, oldKey, newKey); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
 	if len(os.Args) < 2 || os.Args[1] != "serve" {
-		fmt.Fprintln(os.Stderr, "usage: conn3x-ui serve [-listen ADDR] [-data DIR] [-key-file FILE | -key-command CMD] [-public-url URL] [-smtp-addr HOST:PORT -smtp-from ADDR ...] [-oidc-issuer URL -oidc-client-id ID -oidc-redirect-url URL ...] [-github-client-id ID -github-org ORG -github-redirect-url URL ...] [-metrics]\n       conn3x-ui rotate-key [-data DIR] (-old-key-file FILE | -old-key-command CMD) (-new-key-file FILE | -new-key-command CMD)\n       conn3x-ui version")
+		fmt.Fprintln(os.Stderr, "usage: conn3x-ui serve [-listen ADDR] [-data DIR] [-database-file FILE] [-key-file FILE | -key-command CMD] [-public-url URL] [-smtp-addr HOST:PORT -smtp-from ADDR ...] [-oidc-issuer URL -oidc-client-id ID -oidc-redirect-url URL ...] [-github-client-id ID -github-org ORG -github-redirect-url URL ...] [-metrics]\n       conn3x-ui rotate-key [-data DIR] [-database-file FILE] (-old-key-file FILE | -old-key-command CMD) (-new-key-file FILE | -new-key-command CMD)\n       conn3x-ui version")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:8080", "address to listen on")
-	data := fs.String("data", "data", "directory for the database and saved plans")
+	data := fs.String("data", "data", "directory for the SQLite database and saved plans")
+	var db databaseSource
+	db.flags(fs)
 	var key keySource
 	fs.StringVar(&key.file, "key-file", "", "file with the base64 key that encrypts credentials; or set "+keyEnv)
 	fs.StringVar(&key.command, "key-command", "", "command that prints the base64 key, such as a KMS decrypt, in place of -key-file")
@@ -101,7 +109,11 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := serve(*listen, *data, key, *publicURL, oc, gc, mailer, *retention, sandboxed, *metrics); err != nil {
+	dsn, err := db.dsn(*data)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := serve(*listen, *data, dsn, key, *publicURL, oc, gc, mailer, *retention, sandboxed, *metrics); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -290,9 +302,9 @@ func setupGitHub(gc githubConfig) (*web.GitHub, error) {
 	return g, err
 }
 
-// rotateKey re-seals every credential in data's database under the new
-// key. Run it with the UI stopped: one still running has the old key.
-func rotateKey(data string, oldSrc, newSrc keySource) error {
+// rotateKey re-seals every credential in the database at dsn under the
+// new key. Run it with the UI stopped: one still running has the old key.
+func rotateKey(dsn string, oldSrc, newSrc keySource) error {
 	oldKey, err := loadKey(oldSrc, keyEnv)
 	if err != nil {
 		return err
@@ -304,11 +316,12 @@ func rotateKey(data string, oldSrc, newSrc keySource) error {
 	if oldKey == nil || newKey == nil {
 		return errors.New("rotate-key needs the old key, from -old-key-file, -old-key-command or " + keyEnv + ", and the new one, from -new-key-file, -new-key-command or " + newKeyEnv)
 	}
-	path := filepath.Join(data, "conn3x-ui.db")
-	if _, err := os.Stat(path); err != nil {
-		return err
+	if !store.IsPostgres(dsn) {
+		if _, err := os.Stat(dsn); err != nil {
+			return err
+		}
 	}
-	st, err := store.Open(path)
+	st, err := store.Open(dsn)
 	if err != nil {
 		return err
 	}
@@ -322,6 +335,50 @@ func rotateKey(data string, oldSrc, newSrc keySource) error {
 	}
 	log.Printf("re-sealed %d credentials under the new key. Start the UI with it from now on", n)
 	return nil
+}
+
+// databaseEnv holds the PostgreSQL URL when -database and -database-file
+// don't.
+const databaseEnv = "CONN3X_UI_DATABASE"
+
+// databaseSource is where the store is: a PostgreSQL URL from -database,
+// -database-file or databaseEnv, or by default a SQLite file in -data.
+type databaseSource struct{ url, file string }
+
+func (d *databaseSource) flags(fs *flag.FlagSet) {
+	fs.StringVar(&d.url, "database", "", "PostgreSQL URL, postgres://USER@HOST/DB, in place of SQLite in -data; one with a password goes in -database-file or "+databaseEnv)
+	fs.StringVar(&d.file, "database-file", "", "file with the PostgreSQL URL, password and all; or set "+databaseEnv)
+}
+
+// dsn is the URL from d or databaseEnv, which is taken out of the
+// environment so no run inherits it, or else the SQLite file in data. No
+// error quotes the URL: it may hold a password.
+func (d databaseSource) dsn(data string) (string, error) {
+	u := os.Getenv(databaseEnv)
+	os.Unsetenv(databaseEnv)
+	switch {
+	case d.url != "" && d.file != "":
+		return "", errors.New("give the database as -database or -database-file, not both")
+	case d.url != "":
+		// Any local process can read a command line, runs included.
+		if p, err := url.Parse(d.url); err != nil || p.Query().Has("password") || p.User != nil && p.User.String() != p.User.Username() {
+			return "", errors.New("-database can't hold a password, which any local process could read on the command line: put the URL in -database-file or " + databaseEnv)
+		}
+		u = d.url
+	case d.file != "":
+		b, err := os.ReadFile(d.file)
+		if err != nil {
+			return "", err
+		}
+		u = strings.TrimSpace(string(b))
+	}
+	if u == "" {
+		return filepath.Join(data, "conn3x-ui.db"), nil
+	}
+	if !store.IsPostgres(u) {
+		return "", errors.New("the database must be a postgres:// or postgresql:// URL")
+	}
+	return u, nil
 }
 
 // smtpPasswordEnv holds the SMTP password when -smtp-password-file doesn't.
@@ -355,7 +412,7 @@ func (mc mailConfig) mailer() (*mail.Mailer, error) {
 	return &mail.Mailer{Addr: mc.addr, From: from[0], User: mc.user, Password: pw}, nil
 }
 
-func serve(listen, data string, keySrc keySource, publicURL string, oc oidcConfig, gc githubConfig, mailer *mail.Mailer, retention time.Duration, sandboxed, metrics bool) error {
+func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidcConfig, gc githubConfig, mailer *mail.Mailer, retention time.Duration, sandboxed, metrics bool) error {
 	if publicURL != "" {
 		if u, err := url.Parse(publicURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("-public-url must be an http or https URL, such as https://conn3x.example.com")
@@ -368,7 +425,7 @@ func serve(listen, data string, keySrc keySource, publicURL string, oc oidcConfi
 	if err := os.MkdirAll(data, 0o700); err != nil {
 		return err
 	}
-	st, err := store.Open(filepath.Join(data, "conn3x-ui.db"))
+	st, err := store.Open(dsn)
 	if err != nil {
 		return err
 	}
@@ -399,10 +456,14 @@ func serve(listen, data string, keySrc keySource, publicURL string, oc oidcConfi
 		if err == nil {
 			err = st.SetUser(ctx, id, true, false)
 		}
-		if err != nil {
+		switch {
+		case store.IsDuplicate(err):
+			log.Print("another instance, starting at the same time, created the admin account and printed its password")
+		case err != nil:
 			return err
+		default:
+			log.Printf("created the admin account. Sign in as admin with the password %s", password)
 		}
-		log.Printf("created the admin account. Sign in as admin with the password %s", password)
 	}
 	o, err := setupOIDC(ctx, oc)
 	if err != nil {

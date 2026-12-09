@@ -113,16 +113,15 @@ func (s *Store) CreateEventRule(ctx context.Context, e EventRule) (EventRule, []
 	if e.Signature == "" {
 		e.Signature = SignatureConn3x
 	}
-	res, err := s.db.ExecContext(ctx, "INSERT INTO event_rules (project_id, name, secret, payload, signature, alertname, labels, limit_label, vars, mode, debounce_minutes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		e.ProjectID, e.Name, sealed, e.Payload, e.Signature, e.Alertname, e.Labels, e.LimitLabel, e.Vars, e.Mode, e.DebounceMinutes, e.CreatedAt)
+	err := s.db.QueryRowContext(ctx, "INSERT INTO event_rules (project_id, name, secret, payload, signature, alertname, labels, limit_label, vars, mode, debounce_minutes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+		e.ProjectID, e.Name, sealed, e.Payload, e.Signature, e.Alertname, e.Labels, e.LimitLabel, e.Vars, e.Mode, e.DebounceMinutes, e.CreatedAt).Scan(&e.ID)
+	if IsDuplicate(err) {
+		return e, nil, fmt.Errorf("this project already has an event rule called %s", e.Name)
+	}
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
-			return e, nil, fmt.Errorf("this project already has an event rule called %s", e.Name)
-		}
 		return e, nil, err
 	}
-	e.ID, err = res.LastInsertId()
-	return e, secret, err
+	return e, secret, nil
 }
 
 // EventRules returns a project's rules, by name.
@@ -199,8 +198,15 @@ func (s *Store) SeeDelivery(ctx context.Context, ruleID int64, delivery string) 
 // update checks and claims, so two events at once start one run.
 func (s *Store) ClaimEventRun(ctx context.Context, ruleID int64) (bool, error) {
 	t := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, "UPDATE event_rules SET last_started_at=? WHERE id=? AND (last_started_at = '' OR last_started_at <= strftime('%Y-%m-%dT%H:%M:%SZ', ?, '-' || debounce_minutes || ' minutes'))",
-		t.Format(time.RFC3339), ruleID, t.Format(time.RFC3339))
+	var debounce int
+	if err := s.db.QueryRowContext(ctx, "SELECT debounce_minutes FROM event_rules WHERE id=?", ruleID).Scan(&debounce); errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	cutoff := t.Add(-time.Duration(debounce) * time.Minute).Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, "UPDATE event_rules SET last_started_at=? WHERE id=? AND (last_started_at = '' OR last_started_at <= ?)",
+		t.Format(time.RFC3339), ruleID, cutoff)
 	if err != nil {
 		return false, err
 	}
@@ -218,12 +224,10 @@ type EventInput struct {
 // CreateEventRun adds a queued drift check that rule started, keeping the
 // event's body and what the run takes from it, and returns its ID.
 func (s *Store) CreateEventRun(ctx context.Context, rule EventRule, body string, in EventInput) (int64, error) {
-	res, err := s.db.ExecContext(ctx, "INSERT INTO runs (project_id, kind, status, created_at, event_rule_id, event_rule_name, event_body, event_limit, event_env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		rule.ProjectID, KindDrift, StatusQueued, now(), rule.ID, rule.Name, body, in.Limit, strings.Join(in.Env, "\n"))
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	var id int64
+	err := s.db.QueryRowContext(ctx, "INSERT INTO runs (project_id, kind, status, created_at, event_rule_id, event_rule_name, event_body, event_limit, event_env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+		rule.ProjectID, KindDrift, StatusQueued, now(), rule.ID, rule.Name, body, in.Limit, strings.Join(in.Env, "\n")).Scan(&id)
+	return id, err
 }
 
 // InheritEvent gives run id the event rule of run from, and what it took
@@ -262,7 +266,7 @@ func (s *Store) EventBody(ctx context.Context, runID int64) (string, error) {
 
 // resealRules re-seals every event rule's secret from old to next, inside
 // RotateKey's transaction, and returns how many there were.
-func resealRules(ctx context.Context, tx *sql.Tx, old, next cipher.AEAD) (int, error) {
+func resealRules(ctx context.Context, tx *tx, old, next cipher.AEAD) (int, error) {
 	type row struct {
 		id, projectID int64
 		name          string

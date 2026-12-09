@@ -486,7 +486,7 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 }
 
 func saveError(err error) string {
-	if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+	if store.IsDuplicate(err) {
 		return "A project with that name already exists."
 	}
 	return err.Error()

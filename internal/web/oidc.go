@@ -323,7 +323,7 @@ func (s *Server) createOIDCUser(r *http.Request, issuer, via, subject, username,
 		if id, err = s.Store.CreateOIDCUser(r.Context(), n, issuer, subject); err == nil {
 			break
 		}
-		if !strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		if !store.IsDuplicate(err) {
 			return store.User{}, err
 		}
 	}

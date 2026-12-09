@@ -234,9 +234,16 @@ type HostSummary struct {
 // HostSummaries lists every host userID can see, with its OS and package
 // count worked out in SQL, so the hosts page doesn't decode every fact.
 func (s *Store) HostSummaries(ctx context.Context, userID int64) ([]HostSummary, error) {
+	os := `trim(COALESCE(json_extract(facts, '$.os_id'), '') || ' ' || COALESCE(json_extract(facts, '$.os_version'), ''))`
+	packages := `(SELECT count(*) FROM json_each(facts, '$.packages'))`
+	if s.db.pg {
+		os = `trim(COALESCE(facts::jsonb ->> 'os_id', '') || ' ' || COALESCE(facts::jsonb ->> 'os_version', ''))`
+		packages = `CASE jsonb_typeof(facts::jsonb -> 'packages') WHEN 'object' THEN (SELECT count(*) FROM jsonb_object_keys(facts::jsonb -> 'packages'))
+			WHEN 'array' THEN jsonb_array_length(facts::jsonb -> 'packages') ELSE 0 END`
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT host, (SELECT name FROM projects WHERE id = project_id),
-		COALESCE(MAX(CASE source WHEN 'conn3x_host' THEN trim(COALESCE(json_extract(facts, '$.os_id'), '') || ' ' || COALESCE(json_extract(facts, '$.os_version'), '')) END), ''),
-		COALESCE(MAX(CASE source WHEN 'conn3x_packages' THEN (SELECT count(*) FROM json_each(facts, '$.packages')) END), 0),
+		COALESCE(MAX(CASE source WHEN 'conn3x_host' THEN `+os+` END), ''),
+		COALESCE(MAX(CASE source WHEN 'conn3x_packages' THEN `+packages+` END), 0),
 		MAX(at)
 		FROM host_facts WHERE `+visible+` GROUP BY host, project_id ORDER BY host, project_id`, userID)
 	if err != nil {

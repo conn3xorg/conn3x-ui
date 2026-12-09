@@ -32,7 +32,7 @@ func TestRotateKeyCommand(t *testing.T) {
 	oldFile, oldB64 := keyFile("old")
 	newFile, newB64 := keyFile("new")
 	wrongFile, _ := keyFile("wrong")
-	if err := rotateKey(data, oldFile, newFile); err == nil {
+	if err := rotateKey(filepath.Join(data, "conn3x-ui.db"), oldFile, newFile); err == nil {
 		t.Error("rotated a database that isn't there")
 	}
 	if _, err := os.Stat(filepath.Join(data, "conn3x-ui.db")); err == nil {
@@ -50,14 +50,14 @@ func TestRotateKeyCommand(t *testing.T) {
 	var logged bytes.Buffer
 	log.SetOutput(&logged)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	err := rotateKey(data, wrongFile, newFile)
+	err := rotateKey(filepath.Join(data, "conn3x-ui.db"), wrongFile, newFile)
 	if err == nil {
 		t.Error("rotated with the wrong old key")
 	}
-	if err := rotateKey(data, oldFile, newFile); err != nil {
+	if err := rotateKey(filepath.Join(data, "conn3x-ui.db"), oldFile, newFile); err != nil {
 		t.Fatal(err)
 	}
-	if err := rotateKey(data, oldFile, newFile); err == nil {
+	if err := rotateKey(filepath.Join(data, "conn3x-ui.db"), oldFile, newFile); err == nil {
 		t.Error("the old key still rotates")
 	}
 	out := logged.String() + err.Error()
@@ -135,5 +135,42 @@ func TestSetupGitHubRefusesTeamSlugs(t *testing.T) {
 	t.Setenv(githubSecretEnv, "s")
 	if g, err := setupGitHub(padded); err != nil || g.AdminTeam != "123" || g.TeamRoles[0].Group != "456" {
 		t.Errorf("leading zeros: %+v, %v", g, err)
+	}
+}
+
+// The PostgreSQL URL comes from a flag only without a password, else from
+// a file or the environment, which no run inherits, and no error quotes it.
+func TestDatabaseSource(t *testing.T) {
+	const secret = "s3cret-pw"
+	file := filepath.Join(t.TempDir(), "db")
+	os.WriteFile(file, []byte("postgres://ui:"+secret+"@db.example/ui\n"), 0o600)
+	t.Setenv(databaseEnv, "postgres://ui:"+secret+"@env.example/ui")
+	if got, err := (databaseSource{}).dsn("data"); err != nil || got != "postgres://ui:"+secret+"@env.example/ui" {
+		t.Errorf("env: %q %v", got, err)
+	}
+	if v, ok := os.LookupEnv(databaseEnv); ok {
+		t.Errorf("%s left for runs to inherit: %q", databaseEnv, v)
+	}
+	for _, c := range []struct {
+		src     databaseSource
+		want    string
+		wantErr bool
+	}{
+		{databaseSource{}, filepath.Join("data", "conn3x-ui.db"), false},
+		{databaseSource{file: file}, "postgres://ui:" + secret + "@db.example/ui", false},
+		{databaseSource{url: "postgres://ui@db.example/ui?sslmode=verify-full"}, "postgres://ui@db.example/ui?sslmode=verify-full", false},
+		{databaseSource{url: "postgres://ui:" + secret + "@db.example/ui"}, "", true},
+		{databaseSource{url: "postgres://ui:@db.example/ui"}, "", true},
+		{databaseSource{url: "postgres://db.example/ui?password=" + secret}, "", true},
+		{databaseSource{url: "postgres://ui@db.example/ui", file: file}, "", true},
+		{databaseSource{url: "mysql://ui:" + secret + "@db.example/ui"}, "", true},
+	} {
+		got, err := c.src.dsn("data")
+		if got != c.want || (err != nil) != c.wantErr {
+			t.Errorf("%+v: %q %v", c.src, got, err)
+		}
+		if err != nil && strings.Contains(err.Error(), secret) {
+			t.Errorf("error quotes the password: %v", err)
+		}
 	}
 }

@@ -71,7 +71,7 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		if id, err = s.Store.CreateUser(r.Context(), name, password); err == nil && admin {
 			err = s.Store.SetUser(r.Context(), id, true, false)
 		}
-		if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		if err != nil && store.IsDuplicate(err) {
 			err = errors.New("A user with that name already exists.")
 		}
 	}

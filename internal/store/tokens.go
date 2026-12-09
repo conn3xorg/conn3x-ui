@@ -55,7 +55,7 @@ func (s *Store) CreateAPIToken(ctx context.Context, userID int64, name string, d
 	t := time.Now().UTC()
 	_, err := s.db.ExecContext(ctx, "INSERT INTO api_tokens (user_id, name, hash, created_at, expires_at, scope, project_id) VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, 0))",
 		userID, name, tokenHash(token), t.Format(time.RFC3339), t.AddDate(0, 0, days).Format(time.RFC3339), scope, projectID)
-	if err != nil && strings.Contains(err.Error(), "UNIQUE") {
+	if IsDuplicate(err) {
 		return "", fmt.Errorf("you already have a token called %s", name)
 	}
 	return token, err

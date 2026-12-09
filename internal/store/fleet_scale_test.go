@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -30,12 +29,7 @@ func TestFleetScale(t *testing.T) {
 
 func fleetScale(t *testing.T, hosts int) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "ui.db")
-	s, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := open(t)
 	pid, err := s.CreateProject(ctx, Project{Name: "fleet", GitURL: "https://example.invalid/fleet.git", Path: "."})
 	if err != nil {
 		t.Fatal(err)
@@ -79,8 +73,15 @@ func fleetScale(t *testing.T, hosts int) {
 		}
 	}
 	fill := time.Since(start)
-	fi, _ := os.Stat(path)
-	t.Logf("%d hosts: %d step results, filled in %s, database %d MB", hosts, hosts*5*2*90, fill.Round(time.Second), fi.Size()>>20)
+	var size int64
+	sizeQuery := "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"
+	if s.db.pg {
+		sizeQuery = "SELECT SUM(pg_total_relation_size(c.oid)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relkind = 'r'"
+	}
+	if err := s.db.QueryRow(sizeQuery).Scan(&size); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d hosts: %d step results, filled in %s, database %d MB", hosts, hosts*5*2*90, fill.Round(time.Second), size>>20)
 
 	time1 := func(name string, f func() (int, error)) {
 		t.Helper()

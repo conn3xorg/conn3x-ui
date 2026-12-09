@@ -6,7 +6,6 @@ package store
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -15,11 +14,7 @@ import (
 // one host only; both keep to the projects a user can view.
 func TestHostSummariesAndHost(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(filepath.Join(t.TempDir(), "ui.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := open(t)
 	pid, _ := s.CreateProject(ctx, Project{Name: "web", GitURL: "https://e/w.git", GitRef: "main", Path: "."})
 	other, _ := s.CreateProject(ctx, Project{Name: "other", GitURL: "https://e/o.git", GitRef: "main", Path: "."})
 	run, _ := s.CreateRun(ctx, pid, KindDrift, 0)

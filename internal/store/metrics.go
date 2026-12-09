@@ -6,7 +6,8 @@ package store
 import "context"
 
 // The queries behind /metrics; TestMetricsQueryPlans checks each reads
-// indexes rather than whole tables. A project's latest drift check or plan
+// indexes rather than whole tables on SQLite, and PostgreSQL drops the
+// INDEXED BY. A project's latest drift check or plan
 // is found by walking runs_project back from its newest run; INDEXED BY
 // keeps ANALYZE from picking runs_counts, which would sort every one of
 // the project's runs of that kind.
@@ -15,11 +16,11 @@ const (
 		FROM run_counts c JOIN projects p ON p.id = c.project_id
 		WHERE c.runs > 0 ORDER BY c.project_id, c.kind, c.status`
 	driftHostsQuery = `SELECT name, (SELECT COUNT(*) FROM run_hosts h WHERE h.run_id = last AND h.outcome = 'drift')
-		FROM (SELECT p.name, (SELECT id FROM runs INDEXED BY runs_project WHERE project_id = p.id AND kind = 'drift' AND outcome != '' ORDER BY id DESC LIMIT 1) AS last FROM projects p)
+		FROM (SELECT p.name, (SELECT id FROM runs INDEXED BY runs_project WHERE project_id = p.id AND kind = 'drift' AND outcome != '' ORDER BY id DESC LIMIT 1) AS last FROM projects p) AS latest
 		WHERE last IS NOT NULL ORDER BY name`
-	approvalsQuery = `SELECT p.name, COALESCE((SELECT r.status = 'succeeded'
+	approvalsQuery = `SELECT p.name, COALESCE((SELECT CASE WHEN r.status = 'succeeded'
 			AND NOT EXISTS (SELECT 1 FROM runs a WHERE a.plan_run_id = r.id)
-			AND EXISTS (SELECT 1 FROM run_hosts h WHERE h.run_id = r.id AND h.outcome = 'changes')
+			AND EXISTS (SELECT 1 FROM run_hosts h WHERE h.run_id = r.id AND h.outcome = 'changes') THEN 1 ELSE 0 END
 		FROM runs r INDEXED BY runs_project WHERE r.project_id = p.id AND r.kind = 'plan' ORDER BY r.id DESC LIMIT 1), 0)
 		FROM projects p ORDER BY p.name`
 )

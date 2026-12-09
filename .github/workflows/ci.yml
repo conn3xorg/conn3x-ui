@@ -28,3 +28,30 @@ jobs:
       # -timeout fails a hung test with every goroutine's stack, well before
       # the runner's own limit cancels the job and its log is lost.
       - run: go test -race -timeout 9m ./...
+
+  # The store's tests again, each in a schema of its own on PostgreSQL
+  # (conn3xorg/conn3x#1769). The rest of the suite stays on SQLite.
+  postgres:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test -race -timeout 9m ./internal/store/
+        env:
+          CONN3X_UI_TEST_POSTGRES: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable

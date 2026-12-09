@@ -10,19 +10,56 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
+// open is a new, empty store: SQLite, or with CONN3X_UI_TEST_POSTGRES set
+// to a postgres:// URL, a schema of its own in that database.
 func open(t *testing.T) *Store {
-	s, err := Open(filepath.Join(t.TempDir(), "ui.db"))
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ui.db")
+	if u := os.Getenv("CONN3X_UI_TEST_POSTGRES"); u != "" {
+		path = pgSchema(t, u)
+	}
+	s, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
 	return s
+}
+
+// pgSchema makes a schema in the database at dsn, dropped when the test
+// ends, and returns dsn with that schema as its search_path.
+func pgSchema(t *testing.T, dsn string) string {
+	t.Helper()
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := "test_" + Token(8)
+	if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		admin.Exec("DROP SCHEMA " + schema + " CASCADE")
+		admin.Close()
+	})
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 func TestProjects(t *testing.T) {
@@ -96,6 +133,41 @@ func TestRunsAndEvents(t *testing.T) {
 	s.DeleteProject(ctx, pid)
 	if _, err := s.Run(ctx, id); !errors.Is(err, ErrNotFound) {
 		t.Errorf("run outlived project: %v", err)
+	}
+}
+
+// Many approvers at once start one apply of a plan, and a run's lines
+// written at once each get their own seq, on either database.
+func TestConcurrentWrites(t *testing.T) {
+	s := open(t)
+	ctx := context.Background()
+	pid, _ := s.CreateProject(ctx, Project{Name: "p"})
+	plan, _ := s.CreateRun(ctx, pid, KindPlan, 0)
+	s.FinishRun(ctx, plan, StatusSucceeded, "")
+	var wg sync.WaitGroup
+	var applied, appended atomic.Int64
+	for range 8 {
+		wg.Go(func() {
+			if _, err := s.CreateApply(ctx, plan, 0); err == nil {
+				applied.Add(1)
+			} else if !errors.Is(err, ErrNotApplicable) {
+				t.Error(err)
+			}
+			for range 10 {
+				if _, err := s.AppendEvent(ctx, plan, []byte("{}")); err != nil {
+					t.Error(err)
+					return
+				}
+				appended.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if applied.Load() != 1 {
+		t.Errorf("%d applies of one plan", applied.Load())
+	}
+	if lines, last, err := s.Events(ctx, plan); err != nil || len(lines) != 80 || last != 80 || appended.Load() != 80 {
+		t.Errorf("%d lines, last %d, %d appended: %v", len(lines), last, appended.Load(), err)
 	}
 }
 
@@ -765,5 +837,14 @@ func TestSeeDeliveryKeepsGitHub(t *testing.T) {
 	}
 	if fresh, _ := s.SeeDelivery(ctx, c3.ID, "old"); !fresh {
 		t.Error("a conn3x-ui rule kept a delivery ID past a day")
+	}
+}
+
+// A PostgreSQL store that won't open says so without the URL's password.
+func TestOpenPostgresHidesPassword(t *testing.T) {
+	for _, dsn := range []string{"postgres://ui:s3cret-pw@127.0.0.1:1/ui?connect_timeout=2", "postgres://ui:s3cret-pw@[bad/ui"} {
+		if _, err := Open(dsn); err == nil || strings.Contains(err.Error(), "s3cret-pw") {
+			t.Errorf("%v", err)
+		}
 	}
 }
