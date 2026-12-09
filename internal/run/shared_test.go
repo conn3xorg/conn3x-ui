@@ -210,14 +210,14 @@ func TestReadRunWritten(t *testing.T) {
 	big.Truncate(maxRunFile + 1)
 	big.Close()
 
-	if b, err := readRunWritten(filepath.Join(dir, "plan.bin")); err != nil || string(b) != "plan" {
+	if b, err := ReadRunWritten(filepath.Join(dir, "plan.bin")); err != nil || string(b) != "plan" {
 		t.Errorf("plan: %q %v", b, err)
 	}
-	if _, err := readRunWritten(filepath.Join(dir, "none.json")); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := ReadRunWritten(filepath.Join(dir, "none.json")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("missing: %v", err)
 	}
 	for _, name := range []string{"link.json", "dir.json", "big.bin"} {
-		if b, err := readRunWritten(filepath.Join(dir, name)); err == nil {
+		if b, err := ReadRunWritten(filepath.Join(dir, name)); err == nil {
 			t.Errorf("%s read: %q", name, b)
 		}
 	}

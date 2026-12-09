@@ -61,8 +61,27 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "copy-to-postgres" {
+		fs := flag.NewFlagSet("copy-to-postgres", flag.ExitOnError)
+		data := fs.String("data", "data", "directory with the SQLite database and saved plans to copy")
+		var db databaseSource
+		db.flags(fs)
+		var key keySource
+		fs.StringVar(&key.file, "key-file", "", "file with the credentials key, which seals the saved plans in the database; or set "+keyEnv)
+		fs.StringVar(&key.command, "key-command", "", "command that prints the key, in place of -key-file")
+		dryRun := fs.Bool("dry-run", false, "copy and count, then roll back")
+		fs.Parse(os.Args[2:])
+		dsn, err := db.dsn(*data)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := copyToPostgres(*data, dsn, key, *dryRun); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) < 2 || os.Args[1] != "serve" {
-		fmt.Fprintln(os.Stderr, "usage: conn3x-ui serve [-listen ADDR] [-data DIR] [-database-file FILE] [-key-file FILE | -key-command CMD] [-public-url URL] [-smtp-addr HOST:PORT -smtp-from ADDR ...] [-oidc-issuer URL -oidc-client-id ID -oidc-redirect-url URL ...] [-github-client-id ID -github-org ORG -github-redirect-url URL ...] [-metrics]\n       conn3x-ui rotate-key [-data DIR] [-database-file FILE] (-old-key-file FILE | -old-key-command CMD) (-new-key-file FILE | -new-key-command CMD)\n       conn3x-ui version")
+		fmt.Fprintln(os.Stderr, "usage: conn3x-ui serve [-listen ADDR] [-data DIR] [-database-file FILE] [-key-file FILE | -key-command CMD] [-public-url URL] [-smtp-addr HOST:PORT -smtp-from ADDR ...] [-oidc-issuer URL -oidc-client-id ID -oidc-redirect-url URL ...] [-github-client-id ID -github-org ORG -github-redirect-url URL ...] [-metrics]\n       conn3x-ui rotate-key [-data DIR] [-database-file FILE] (-old-key-file FILE | -old-key-command CMD) (-new-key-file FILE | -new-key-command CMD)\n       conn3x-ui copy-to-postgres [-data DIR] -database-file FILE [-key-file FILE | -key-command CMD] [-dry-run]\n       conn3x-ui version")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
@@ -337,6 +356,66 @@ func rotateKey(dsn string, oldSrc, newSrc keySource) error {
 		return err
 	}
 	log.Printf("re-sealed %d credentials under the new key. Start the UI with it from now on", n)
+	return nil
+}
+
+// copyToPostgres copies the SQLite store in data, and the plans and
+// reports kept beside it, into the empty PostgreSQL database at dsn, and
+// prints each table's rows on both sides. Run it with the UI stopped, as
+// the database's owner: it creates the schema.
+func copyToPostgres(data, dsn string, keySrc keySource, dryRun bool) error {
+	if !store.IsPostgres(dsn) {
+		return errors.New("copy-to-postgres needs the PostgreSQL database to copy into, from -database, -database-file or " + databaseEnv)
+	}
+	key, err := loadKey(keySrc, keyEnv)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(data, "conn3x-ui.db")
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	src, err := store.Open(path)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if key != nil {
+		if err := src.SetKey(key); err != nil {
+			return err
+		}
+	}
+	ctx := context.Background()
+	// A wrong key would seal the plans so nothing opens them.
+	if n, err := src.CheckKey(ctx); err != nil {
+		return err
+	} else if n > 0 && key == nil {
+		return fmt.Errorf("%d credentials are saved, so give the key they were saved with, from -key-file, -key-command or %s: saved plans are sealed with it", n, keyEnv)
+	}
+	dst, err := store.Open(dsn)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	if key != nil {
+		if err := dst.SetKey(key); err != nil {
+			return err
+		}
+	}
+	counts, err := dst.CopyFrom(ctx, src, func(id int64, name string) ([]byte, error) {
+		return run.ReadRunWritten(filepath.Join(data, "runs", strconv.FormatInt(id, 10), name))
+	}, !dryRun)
+	for _, c := range counts {
+		fmt.Printf("%-18s %10d %10d\n", c.Table, c.From, c.To)
+	}
+	switch {
+	case err != nil:
+		return err
+	case dryRun:
+		log.Print("dry run: the counts match, and nothing was kept but the empty schema")
+	default:
+		log.Print("copied. Grant the UI's role its rights as for a new database, then start it with -database-file")
+	}
 	return nil
 }
 

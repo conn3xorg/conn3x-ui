@@ -169,7 +169,27 @@ The audit log's triggers refuse every change and delete, but they're the owner's
 
 `-database URL` takes only a URL with no password in it, such as one that signs in with a client certificate, since any process on the host can read a command line. The UI takes `CONN3X_UI_DATABASE` out of its environment once it's read, so no run inherits it, and it never logs or shows the URL. `PGPASSWORD` gets no such care: every run would inherit it. At start the UI warns when the URL has no password, passfile or client certificate, and when it names another host without `sslmode=verify-full` or `verify-ca`, since anyone in between could then read or change what it sends. It opens at most 10 connections, and gives up after 30 seconds when the database doesn't answer. It's tested on PostgreSQL 17, and needs 12 or later built with ICU, as the official images are.
 
-`-data` is still needed, for each run's checkout and credential files while it runs, and `rotate-key` takes the same `-database-file`. A new database starts empty: nothing copies an existing SQLite store into it yet.
+`-data` is still needed, for each run's checkout and credential files while it runs, and `rotate-key` takes the same `-database-file`. A new database starts empty; to bring an existing SQLite store along, see the next section.
+
+#### Moving from SQLite to PostgreSQL
+
+`copy-to-postgres` copies a SQLite store into a new PostgreSQL database: users, sessions, projects, roles, credentials, event rules, API tokens, runs and their output, the fleet store, and the audit log, with the same IDs. Credentials and event rule secrets are copied sealed, so they open with the same key. Saved plans and apply reports move from `-data/runs` into the database, sealed with the key when you give it one. It's one transaction: anything goes wrong and the database is left as it was.
+
+1. Make the two roles and the database as above, but don't start the UI on it: the copy creates the schema, and refuses a database that has anything in it.
+2. Stop the UI.
+3. Back up `-data`. The copy only reads it, but it's the store you're leaving.
+4. Copy, with the owner's URL, since it creates the schema. Give the credentials key if there is one; with credentials saved, the copy won't go without it:
+
+   ```sh
+   (umask 077; echo 'postgres://conn3x_ui_owner:PASSWORD@db.example.com/conn3x_ui?sslmode=verify-full' > conn3x-ui.owner.database)
+   ./conn3x-ui copy-to-postgres -data ./data -database-file conn3x-ui.owner.database -key-file conn3x-ui.key -dry-run
+   ./conn3x-ui copy-to-postgres -data ./data -database-file conn3x-ui.owner.database -key-file conn3x-ui.key
+   ```
+
+   It prints each table's rows in SQLite and in PostgreSQL, and fails, keeping nothing, if any pair differs. `-dry-run` does the whole copy and the count, then rolls back; only the empty schema stays. `run_counts` is rebuilt from the runs rather than copied, so a count that has gone to zero in SQLite isn't carried over. Shared-instance tables, such as leases and cancel requests, start empty. The audit log keeps every entry, and its triggers stay on: they refuse changes and deletes, not inserts. The copy adds one entry of its own, with how many runs, audit entries and saved files it brought.
+5. Give the UI's role its grants, as for a new database, and start the UI with its own URL in `-database-file`. Keep `-data`: the UI still needs it for checkouts.
+
+A saved plan or report that's a link, isn't a plain file, or is over 64 MB stops the copy, as it would stop a run.
 
 #### More than one instance
 

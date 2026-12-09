@@ -104,7 +104,7 @@ func (r *Runner) ReportFile(runID int64) string {
 // the data directory, or in the database when other instances share it,
 // so the one that applies a plan needn't be the one that made it.
 func (r *Runner) keepFile(id int64, name, src string) error {
-	b, err := readRunWritten(src)
+	b, err := ReadRunWritten(src)
 	if err != nil {
 		return err
 	}
@@ -121,10 +121,10 @@ func (r *Runner) keepFile(id int64, name, src string) error {
 // maxRunFile is the most a saved plan or report may hold.
 const maxRunFile = 64 << 20
 
-// readRunWritten reads a file a run wrote in its checkout, which the run
+// ReadRunWritten reads a file a run wrote in its checkout, which the run
 // could have made anything: it must be a regular file, not a link to one
 // such as the credentials key, and no bigger than maxRunFile.
-func readRunWritten(path string) ([]byte, error) {
+func ReadRunWritten(path string) ([]byte, error) {
 	base := filepath.Base(path)
 	before, err := os.Lstat(path)
 	if err != nil {
