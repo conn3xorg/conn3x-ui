@@ -42,6 +42,9 @@ type GitHub struct {
 	key       []byte // signs the sign-in cookie; see OIDC.key
 }
 
+// UseKey is OIDC.UseKey for GitHub's sign-in cookie.
+func (g *GitHub) UseKey(key []byte) { g.key = key }
+
 // NewGitHub sets up sign-in with the OAuth app clientID at base, for org's
 // members. read:org lets it read their membership and teams.
 func NewGitHub(base, clientID, clientSecret, redirectURL, org string) (*GitHub, error) {

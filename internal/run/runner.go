@@ -74,25 +74,70 @@ type Runner struct {
 	// Retention is how long the fleet store keeps step results. The latest
 	// facts per host are kept for good.
 	Retention time.Duration
+	// instance names this runner in the leases it holds when other
+	// instances share the database.
+	instance string
 }
 
 // New makes a Runner. Cancelling ctx interrupts every running conn3x.
 func New(ctx context.Context, st *store.Store, dataDir string) *Runner {
 	return &Runner{Store: st, DataDir: dataDir, Log: log.Default(), ctx: ctx,
-		locks: map[int64]*sync.Mutex{}, subs: map[int64]map[chan Line]struct{}{}, cancels: map[int64]context.CancelCauseFunc{}, hide: map[int64]*strings.Replacer{}, splayed: map[int64]time.Time{}, Retention: 90 * 24 * time.Hour}
+		locks: map[int64]*sync.Mutex{}, subs: map[int64]map[chan Line]struct{}{}, cancels: map[int64]context.CancelCauseFunc{}, hide: map[int64]*strings.Replacer{}, splayed: map[int64]time.Time{}, Retention: 90 * 24 * time.Hour, instance: store.Token(8)}
 }
 
 // Wait blocks until every run has finished.
 func (r *Runner) Wait() { r.wg.Wait() }
 
-// PlanFile is where a plan run's saved plan lives, for an apply.
+// PlanFile is where a plan run's saved plan lives, for an apply, when the
+// database isn't shared; a shared one keeps it, as keepFile says.
 func (r *Runner) PlanFile(runID int64) string {
 	return filepath.Join(r.DataDir, "runs", fmt.Sprint(runID), "plan.bin")
 }
 
-// ReportFile is where an apply run's -report file lives.
+// ReportFile is where an apply run's -report file lives, when the
+// database isn't shared; a shared one keeps it, as keepFile says.
 func (r *Runner) ReportFile(runID int64) string {
 	return filepath.Join(r.DataDir, "runs", fmt.Sprint(runID), "report.json")
+}
+
+// keepFile keeps src as run id's file name, plan.bin or report.json: in
+// the data directory, or in the database when other instances share it,
+// so the one that applies a plan needn't be the one that made it.
+func (r *Runner) keepFile(id int64, name, src string) error {
+	if r.Store.Shared() {
+		b, err := os.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		return r.Store.SaveRunFile(context.Background(), id, name, b)
+	}
+	dst := filepath.Join(r.DataDir, "runs", fmt.Sprint(id), name)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	return copyFile(src, dst)
+}
+
+// RunFile reads run id's file name that keepFile kept, or fs.ErrNotExist.
+func (r *Runner) RunFile(ctx context.Context, id int64, name string) ([]byte, error) {
+	if !r.Store.Shared() {
+		return os.ReadFile(filepath.Join(r.DataDir, "runs", fmt.Sprint(id), name))
+	}
+	b, err := r.Store.RunFile(ctx, id, name)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, fs.ErrNotExist
+	}
+	return b, err
+}
+
+// HasFile says whether keepFile kept run id's file name.
+func (r *Runner) HasFile(ctx context.Context, id int64, name string) bool {
+	if !r.Store.Shared() {
+		_, err := os.Stat(filepath.Join(r.DataDir, "runs", fmt.Sprint(id), name))
+		return err == nil
+	}
+	ok, _ := r.Store.HasRunFile(ctx, id, name)
+	return ok
 }
 
 // StartPlan queues a plan of p with vars, values for variables in
@@ -240,6 +285,12 @@ func (r *Runner) Cancel(runID int64) error {
 	r.mu.Lock()
 	cancel := r.cancels[runID]
 	r.mu.Unlock()
+	if cancel == nil && r.Store.Shared() {
+		// Another instance may have it; it hears through watchCancels.
+		if ok, err := r.Store.RequestCancel(context.Background(), runID); err != nil || ok {
+			return err
+		}
+	}
 	if cancel == nil {
 		return store.ErrNotFound
 	}
@@ -276,14 +327,25 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 	m.Lock()
 	defer m.Unlock()
 	bg := context.Background()
-	if err := r.Store.StartRun(bg, id); err != nil {
-		r.Log.Printf("run %d: %v", id, err)
+	release, err := r.hold(ctx, id, p.ID, cancel)
+	if err == nil {
+		defer release()
+		if err := r.Store.StartRun(bg, id); err != nil {
+			r.Log.Printf("run %d: %v", id, err)
+		}
 	}
 	status, msg := store.StatusSucceeded, ""
-	env, cleanup, err := r.credentials(id, p)
+	var env []string
+	cleanup := func() {}
+	if err == nil {
+		env, cleanup, err = r.credentials(id, p)
+	}
 	if err == nil {
 		err = do(ctx, append(p.EnvList(), env...))
 		cleanup() // success, failure and cancel alike, before anyone hears it's done
+	}
+	if err != nil && context.Cause(ctx) == ErrLostLease {
+		err = ErrLostLease
 	}
 	if err != nil && context.Cause(ctx) == ErrCancelled {
 		status = store.StatusCancelled
@@ -630,11 +692,7 @@ func (r *Runner) doPlan(ctx context.Context, id int64, p store.Project, env []st
 	if msg := unmatched.partial(limit); msg != "" {
 		r.note(id, upperFirst(msg)+"; the plan covers the others.")
 	}
-	dir := filepath.Dir(r.PlanFile(id))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := copyFile(filepath.Join(work, "plan.bin"), r.PlanFile(id)); err != nil {
+	if err := r.keepFile(id, "plan.bin", filepath.Join(work, "plan.bin")); err != nil {
 		return err
 	}
 	r.saveFacts(ctx, id, p, c)
@@ -715,7 +773,11 @@ func (r *Runner) doApply(ctx context.Context, id int64, p store.Project, plan st
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	if err := copyFile(r.PlanFile(plan.ID), filepath.Join(work, "plan.bin")); err != nil {
+	b, err := r.RunFile(ctx, plan.ID, "plan.bin")
+	if err == nil {
+		err = os.WriteFile(filepath.Join(work, "plan.bin"), b, 0o600)
+	}
+	if err != nil {
 		return fmt.Errorf("plan %d has no saved plan file: %w", plan.ID, err)
 	}
 	c, err := r.conn3x(id, p, tmp, work, env)
@@ -726,16 +788,13 @@ func (r *Runner) doApply(ctx context.Context, id int64, p store.Project, plan st
 	if err := c.Run(ctx, r.record(id), "init", "-input=false"); err != nil {
 		return fmt.Errorf("init: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(r.ReportFile(id)), 0o700); err != nil {
-		return err
-	}
 	r.note(id, fmt.Sprintf("conn3x apply -input=false -report=report.json plan.bin (plan %d)", plan.ID))
 	// -report doesn't go with -json, so the stream goes to a file instead.
 	// The report is written in the checkout, since a sandboxed run can't
 	// write to the data directory, and copied there after, even when the
 	// apply failed part way.
 	applyErr := c.RunInto(ctx, r.record(id), filepath.Join(work, "stream.json"), "apply", "-input=false", "-report=report.json", "plan.bin")
-	if err := copyFile(filepath.Join(work, "report.json"), r.ReportFile(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := r.keepFile(id, "report.json", filepath.Join(work, "report.json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if applyErr != nil {

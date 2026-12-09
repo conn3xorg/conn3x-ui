@@ -29,8 +29,8 @@ jobs:
       # the runner's own limit cancels the job and its log is lost.
       - run: go test -race -timeout 9m ./...
 
-  # The store's tests again, each in a schema of its own on PostgreSQL
-  # (conn3xorg/conn3x#1769). The rest of the suite stays on SQLite.
+  # The store's, runner's and web tests again, each in a schema of its own
+  # on PostgreSQL (conn3xorg/conn3x#1769), with two instances sharing one.
   postgres:
     runs-on: ubuntu-24.04
     services:
@@ -52,6 +52,11 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: go test -race -timeout 9m ./internal/store/
+      # The whole web suite under -race is slow here (PBKDF2 at every
+      # sign-in), so -race only for the runs that cross instances.
+      - run: |
+          go test -race -timeout 9m ./internal/store/ ./internal/run/
+          go test -timeout 9m ./internal/web/
+          go test -race -timeout 9m -run 'TestTwoInstances|TestCancel$|TestApplyFromBrowser' ./internal/web/
         env:
           CONN3X_UI_TEST_POSTGRES: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable

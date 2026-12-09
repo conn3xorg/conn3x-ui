@@ -169,9 +169,19 @@ The audit log's triggers refuse every change and delete, but they're the owner's
 
 `-database URL` takes only a URL with no password in it, such as one that signs in with a client certificate, since any process on the host can read a command line. The UI takes `CONN3X_UI_DATABASE` out of its environment once it's read, so no run inherits it, and it never logs or shows the URL. `PGPASSWORD` gets no such care: every run would inherit it. At start the UI warns when the URL has no password, passfile or client certificate, and when it names another host without `sslmode=verify-full` or `verify-ca`, since anyone in between could then read or change what it sends. It opens at most 10 connections, and gives up after 30 seconds when the database doesn't answer. It's tested on PostgreSQL 17, and needs 12 or later built with ICU, as the official images are.
 
-`-data` is still needed, for each run's saved plan and credentials, and `rotate-key` takes the same `-database-file`. A new database starts empty: nothing copies an existing SQLite store into it yet.
+`-data` is still needed, for each run's checkout and credential files while it runs, and `rotate-key` takes the same `-database-file`. A new database starts empty: nothing copies an existing SQLite store into it yet.
 
-Don't run two instances on one database yet. Each would run every scheduled drift check, two runs of one project could overlap, a run's live output and its Cancel button work only on the instance running it, and an apply needs the saved plan in that instance's `-data`. [conn3x#1769](https://github.com/conn3xorg/conn3x/issues/1769) tracks it.
+#### More than one instance
+
+Put two or more instances behind a load balancer, each with its own `-data`, the same database and the same credentials key, and it doesn't matter which one a browser reaches:
+
+- **Signing in.** Sessions live in the database, and so does the key that signs an OIDC or GitHub sign-in on its way to the provider and back, so a sign-in can start on one instance and finish on another.
+- **Scheduled checks** start once. The instances share a lease on the schedule in the database; whichever holds it starts the checks, and if it stops, another takes over within three minutes.
+- **One run per project.** Before a run starts, its instance takes the project's lease and renews it while the run goes on, so two instances never run the same project at once: the second run waits, and says so in its output. An instance that can't renew a lease for 90 seconds stops its run, rather than risk another starting beside it.
+- **Live output and Cancel** work from any instance. Each reads a run's output from the database as it's written, about once a second, and a Cancel pressed on one reaches the instance running the run within a couple of seconds.
+- **Saved plans and apply reports** are kept in the database, sealed with the credentials key when there is one, since a plan holds whatever the state holds. `rotate-key` re-seals them too. Any instance can apply a plan another made.
+
+A run whose instance dies while it runs stays marked running, as it would with one instance, and its project's lease runs out two minutes later so the project can run again.
 
 Listening on anything other than localhost? Put TLS in front. The session cookie is marked Secure off localhost, so plain http to another machine won't sign you in.
 

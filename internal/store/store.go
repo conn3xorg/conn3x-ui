@@ -655,6 +655,11 @@ func (s *Store) SetRunVersion(ctx context.Context, id int64, version string) err
 // FinishRun records the final status. errMsg is empty on success.
 func (s *Store) FinishRun(ctx context.Context, id int64, status, errMsg string) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=?", status, errMsg, now(), id)
+	if err == nil && s.db.pg {
+		// shortcut: a cancel asked for just after this is left behind,
+		// one small row that cancels nothing; sweep them if that adds up.
+		_, err = s.db.ExecContext(ctx, "DELETE FROM run_cancels WHERE run_id=?", id)
+	}
 	return err
 }
 
@@ -987,6 +992,11 @@ func (s *Store) RotateKey(ctx context.Context, newKey []byte) (int, error) {
 	rules, err := resealRules(ctx, tx, s.aead, next.aead)
 	if err != nil {
 		return 0, err
+	}
+	if s.db.pg {
+		if err := resealFiles(ctx, tx, s.aead, next.aead); err != nil {
+			return 0, err
+		}
 	}
 	detail := fmt.Sprintf("%d credentials", len(all))
 	if rules > 0 {

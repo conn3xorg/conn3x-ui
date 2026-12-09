@@ -118,10 +118,21 @@ func Due(schedule string, last, now time.Time) (bool, error) {
 }
 
 // Schedule queues each project's drift checks as they come due, checking
-// once a minute and once at start, until ctx is done.
+// once a minute and once at start, until ctx is done. When other instances
+// share the database, only the one holding the schedule's lease starts
+// them, and Schedule also watches for cancels asked for on the others.
 func (r *Runner) Schedule(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
+	if r.Store.Shared() {
+		watched := make(chan struct{})
+		go func() { r.watchCancels(ctx); close(watched) }()
+		defer func() {
+			<-watched
+			// So another instance takes over at its next tick, not in minutes.
+			r.Store.Release(context.Background(), "schedule", r.instance)
+		}()
+	}
 	for {
 		r.Tick(ctx, time.Now())
 		select {
@@ -134,8 +145,12 @@ func (r *Runner) Schedule(ctx context.Context) {
 
 // Tick queues a drift check of each project whose schedule is due at now
 // and whose last check has finished. Once an hour it also removes step
-// results older than Retention from the fleet store.
+// results older than Retention from the fleet store. When instances share
+// the database, only the one holding the schedule's lease does either.
 func (r *Runner) Tick(ctx context.Context, now time.Time) {
+	if !r.leader(ctx) {
+		return
+	}
 	if r.Retention > 0 && now.Sub(r.pruned) >= time.Hour {
 		r.pruned = now
 		if n, err := r.Store.PruneStepResults(ctx, now.Add(-r.Retention).UTC().Format(time.RFC3339)); err != nil {

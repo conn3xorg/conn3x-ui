@@ -65,6 +65,9 @@ func waitForInterrupt(ch chan os.Signal) {
 func TestMain(m *testing.M) {
 	mode := os.Getenv("CONN3X_FAKE")
 	if mode == "" {
+		if os.Getenv("CONN3X_UI_TEST_POSTGRES") != "" {
+			eventPoll = 20 * time.Millisecond // streams read from the database
+		}
 		os.Exit(m.Run())
 	}
 	interrupt := make(chan os.Signal, 1)
@@ -375,12 +378,14 @@ type env struct {
 	data   string
 	*client
 	srv *Server
+	dsn string
 }
 
 func setup(t *testing.T) env {
 	t.Helper()
 	data := t.TempDir()
-	st, err := store.Open(filepath.Join(data, "ui.db"))
+	dsn := testDSN(t, data)
+	st, err := store.Open(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,7 +399,7 @@ func setup(t *testing.T) env {
 	h := New(st, runner)
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	return env{st, runner, data, newClient(t, srv.URL), h}
+	return env{st, runner, data, newClient(t, srv.URL), h, dsn}
 }
 
 func TestPlanFromBrowser(t *testing.T) {
@@ -429,8 +434,8 @@ func TestPlanFromBrowser(t *testing.T) {
 	if strings.Index(body, "<h3>web1</h3>") > strings.Index(body, "<h3>web2</h3>") {
 		t.Error("hosts aren't in order")
 	}
-	if _, err := os.Stat(filepath.Join(e.data, "runs", strings.TrimPrefix(runPath, "/runs/"), "plan.bin")); err != nil {
-		t.Errorf("plan.bin wasn't kept: %v", err)
+	if !e.runner.HasFile(context.Background(), runID(t, runPath), "plan.bin") {
+		t.Error("plan.bin wasn't kept")
 	}
 
 	// A finished run's stream replays and ends at once, from where asked.
@@ -773,8 +778,8 @@ func TestRealConn3x(t *testing.T) {
 	if _, body := e.get(runPath); !strings.Contains(body, "1 to add") || !strings.Contains(body, `action="`+runPath+`/apply"`) {
 		t.Errorf("run page:\n%s", body)
 	}
-	if _, err := os.Stat(e.runner.PlanFile(1)); err != nil {
-		t.Error(err)
+	if !e.runner.HasFile(context.Background(), 1, "plan.bin") {
+		t.Error("no saved plan")
 	}
 	applyPath, events := e.apply(t, runPath)
 	rn, _ = e.st.Run(context.Background(), 2)
@@ -787,7 +792,7 @@ func TestRealConn3x(t *testing.T) {
 	if state == nil {
 		t.Error("the apply wrote no state")
 	}
-	if b, err := os.ReadFile(e.runner.ReportFile(2)); err != nil || !strings.Contains(string(b), "format_version") {
+	if b, err := e.runner.RunFile(context.Background(), 2, "report.json"); err != nil || !strings.Contains(string(b), "format_version") {
 		t.Errorf("report: %v %s", err, b)
 	}
 	if resp := e.post(runPath+"/apply", url.Values{"csrf": {e.csrf("/")}}); resp.StatusCode != 409 {

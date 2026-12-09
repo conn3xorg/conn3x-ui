@@ -43,9 +43,15 @@ type OIDC struct {
 	verifier    *oidc.IDTokenVerifier
 	client      *http.Client
 	// key signs the cookie that carries a sign-in to the callback. It's
-	// made at start, so a restart drops sign-ins halfway through.
+	// made at start, so a restart drops sign-ins halfway through, unless
+	// UseKey gives it one that lasts.
 	key []byte
 }
+
+// UseKey signs sign-in cookies with key from now on: one every instance
+// on a shared database has, so a sign-in started on one can finish on
+// another.
+func (o *OIDC) UseKey(key []byte) { o.key = key }
 
 // flowTTL is how long a person has at the provider before the sign-in
 // they started expires.

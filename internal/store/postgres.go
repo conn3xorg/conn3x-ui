@@ -229,6 +229,26 @@ var pgMigrations = []string{
 	END $$;
 	CREATE TRIGGER run_counts_keep AFTER INSERT OR DELETE OR UPDATE OF project_id, kind, status, started_at, finished_at ON runs
 		FOR EACH ROW EXECUTE FUNCTION run_counts_keep();`,
+	// 2: what lets instances share the database (conn3xorg/conn3x#1769);
+	// see shared.go.
+	`CREATE TABLE leases (
+		name TEXT PRIMARY KEY,
+		holder TEXT NOT NULL,
+		expires_at TIMESTAMPTZ NOT NULL
+	);
+	CREATE TABLE run_cancels (
+		run_id BIGINT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE
+	);
+	CREATE TABLE run_files (
+		run_id BIGINT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		data BYTEA NOT NULL,
+		PRIMARY KEY (run_id, name)
+	);
+	CREATE TABLE shared_keys (
+		name TEXT PRIMARY KEY,
+		value BYTEA NOT NULL
+	);`,
 }
 
 // openPostgres opens the PostgreSQL database at dsn and brings its schema

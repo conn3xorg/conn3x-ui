@@ -502,6 +502,18 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 	if err != nil {
 		return err
 	}
+	if st.Shared() && (o != nil || g != nil) {
+		key, err := st.SharedKey(ctx, "sign-in")
+		if err != nil {
+			return err
+		}
+		if o != nil {
+			o.UseKey(key)
+		}
+		if g != nil {
+			g.UseKey(key)
+		}
+	}
 	if oc.noPassword {
 		var issuers []string
 		if o != nil {

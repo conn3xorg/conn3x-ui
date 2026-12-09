@@ -973,7 +973,24 @@ func TestPostgresRuntimeRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.CreateRun(ctx, pid, KindPlan, 0); err != nil {
+	runID, err := rt.CreateRun(ctx, pid, KindPlan, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What instances sharing the database need, as the runtime role.
+	if ok, err := rt.Lease(ctx, "schedule", "a", time.Minute); !ok || err != nil {
+		t.Fatalf("lease: %v %v", ok, err)
+	}
+	if err := rt.Release(ctx, "schedule", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RequestCancel(ctx, runID); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.SaveRunFile(ctx, runID, "plan.bin", []byte("plan")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.SharedKey(ctx, "sign-in"); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.Audit(ctx, Entry{Action: "a"}); err != nil {

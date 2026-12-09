@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -822,9 +823,7 @@ func (s *Server) loadRun(w http.ResponseWriter, r *http.Request) (runData, bool)
 		res := run.Group(d.Lines)
 		d.Result = &res
 	}
-	if _, err := os.Stat(s.Runner.ReportFile(d.Run.ID)); err == nil {
-		d.HasReport = true
-	}
+	d.HasReport = s.Runner.HasFile(r.Context(), d.Run.ID, "report.json")
 	if d.Run.EventRule != "" {
 		if d.Event, err = s.Store.EventBody(r.Context(), d.Run.ID); err != nil {
 			s.fail(w, err)
@@ -914,7 +913,21 @@ func (s *Server) runReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="run-%d-report.json"`, rn.ID))
-	http.ServeFile(w, r, s.Runner.ReportFile(rn.ID))
+	if !s.Store.Shared() {
+		http.ServeFile(w, r, s.Runner.ReportFile(rn.ID))
+		return
+	}
+	b, err := s.Runner.RunFile(r.Context(), rn.ID, "report.json")
+	if errors.Is(err, fs.ErrNotExist) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(b)
 }
 
 // historyPage is how many runs the history shows at a time.
@@ -986,6 +999,14 @@ func (s *Server) runEvents(w http.ResponseWriter, r *http.Request) {
 	if after == 0 {
 		after, _ = strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 	}
+	send := func(seq int64, line []byte) {
+		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", seq, strings.ReplaceAll(lineText(line), "\n", "\ndata: "))
+	}
+	done := func() { fmt.Fprint(w, "event: done\ndata: \n\n") }
+	if s.Store.Shared() {
+		s.pollEvents(w, r, rn.ID, after, send, done)
+		return
+	}
 	ch, stop := s.Runner.Subscribe(rn.ID)
 	defer stop()
 	lines, last, err := s.Store.Events(r.Context(), rn.ID)
@@ -993,19 +1014,13 @@ func (s *Server) runEvents(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Accel-Buffering", "no")
+	streamHeaders(w)
 	rc := http.NewResponseController(w)
-	send := func(seq int64, line []byte) {
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", seq, strings.ReplaceAll(lineText(line), "\n", "\ndata: "))
-	}
 	for i, l := range lines {
 		if int64(i+1) > after {
 			send(int64(i+1), l)
 		}
 	}
-	done := func() { fmt.Fprint(w, "event: done\ndata: \n\n") }
 	// The run may have finished between the subscribe and the read; the
 	// status in the database is final either way.
 	if rn, err = s.Store.Run(r.Context(), rn.ID); err == nil && rn.Finished() {
@@ -1031,6 +1046,54 @@ func (s *Server) runEvents(w http.ResponseWriter, r *http.Request) {
 				send(l.Seq, l.Data)
 				rc.Flush()
 			}
+		}
+	}
+}
+
+func streamHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+}
+
+// eventPoll is how often pollEvents reads a run's new lines.
+var eventPoll = time.Second
+
+// pollEvents is runEvents when other instances share the database: any of
+// them may be running the run, so its lines come from the database as
+// they're written, rather than from this instance's runner.
+func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, runID, after int64, send func(int64, []byte), done func()) {
+	rc := http.NewResponseController(w)
+	for first := true; ; first = false {
+		// The status first: once it's final, every line is in.
+		rn, err := s.Store.Run(r.Context(), runID)
+		var lines [][]byte
+		if err == nil {
+			lines, err = s.Store.EventsAfter(r.Context(), runID, after)
+		}
+		if err != nil {
+			if first {
+				s.fail(w, err)
+			}
+			return
+		}
+		if first {
+			streamHeaders(w)
+		}
+		for _, l := range lines {
+			after++
+			send(after, l)
+		}
+		if rn.Finished() {
+			done()
+			rc.Flush()
+			return
+		}
+		rc.Flush()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(eventPoll):
 		}
 	}
 }

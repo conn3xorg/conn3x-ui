@@ -1,0 +1,222 @@
+// Copyright (c) The Conn3x Authors
+// SPDX-License-Identifier: MPL-2.0
+
+package store
+
+import (
+	"context"
+	"crypto/cipher"
+	"crypto/rand"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// What lets several instances share one PostgreSQL database
+// (conn3xorg/conn3x#1769): leases, so one schedule and one run per project
+// go at a time across them; cancel requests, so any instance can stop a
+// run another is running; run files, so an apply finds its plan wherever
+// it was made; and shared keys, so a sign-in can finish on another
+// instance. On SQLite, one instance has the file to itself, so none of it
+// is needed and these do nothing, or aren't called.
+
+// Shared says whether other instances can use the database at once, as
+// they can PostgreSQL's.
+func (s *Store) Shared() bool { return s.db.pg }
+
+// Lease takes the lease called name for holder until ttl from now, or
+// renews it if holder has it, and says whether holder has it now. Another
+// holder's lease can be taken once it has expired. The database's clock
+// decides, so the instances' clocks needn't agree. On SQLite it's always
+// holder's.
+func (s *Store) Lease(ctx context.Context, name, holder string, ttl time.Duration) (bool, error) {
+	if !s.db.pg {
+		return true, nil
+	}
+	var got string
+	err := s.db.QueryRowContext(ctx, "INSERT INTO leases VALUES (?, ?, clock_timestamp() + CAST(? AS BIGINT) * interval '1 millisecond') "+
+		"ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at "+
+		"WHERE leases.holder = excluded.holder OR leases.expires_at < clock_timestamp() RETURNING holder",
+		name, holder, ttl.Milliseconds()).Scan(&got)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Release gives up holder's lease called name, if it has it.
+func (s *Store) Release(ctx context.Context, name, holder string) error {
+	if !s.db.pg {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, "DELETE FROM leases WHERE name = ? AND holder = ?", name, holder)
+	return err
+}
+
+// RequestCancel asks whichever instance has run id to cancel it, and says
+// whether the run was queued or running, so there was something to cancel.
+// The instance hears of it through CancelRequests.
+func (s *Store) RequestCancel(ctx context.Context, id int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, "INSERT INTO run_cancels SELECT id FROM runs WHERE id = ? AND status IN (?, ?) "+
+		"ON CONFLICT (run_id) DO UPDATE SET run_id = excluded.run_id", id, StatusQueued, StatusRunning)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// CancelRequests returns the runs somebody has asked to cancel and that
+// haven't finished.
+func (s *Store) CancelRequests(ctx context.Context) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT run_id FROM run_cancels")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// EventsAfter returns a run's raw lines after seq after, in order. The
+// first has seq after+1, as seqs have no gaps.
+func (s *Store) EventsAfter(ctx context.Context, runID, after int64) ([][]byte, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT line FROM run_events WHERE run_id = ? AND seq > ? ORDER BY seq", runID, after)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][]byte
+	for rows.Next() {
+		var line []byte
+		if err := rows.Scan(&line); err != nil {
+			return nil, err
+		}
+		out = append(out, line)
+	}
+	return out, rows.Err()
+}
+
+// A run file's first byte says whether the rest is sealed with the
+// credentials key. A plan holds what the state holds, secrets included, so
+// it's sealed whenever there's a key.
+const (
+	filePlain  = 0
+	fileSealed = 1
+)
+
+func fileAD(runID int64, name string) []byte { return fmt.Appendf(nil, "run file %d/%s", runID, name) }
+
+func sealFile(aead cipher.AEAD, runID int64, name string, data []byte) []byte {
+	if aead == nil {
+		return append([]byte{filePlain}, data...)
+	}
+	nonce := make([]byte, aead.NonceSize())
+	rand.Read(nonce)
+	return aead.Seal(append([]byte{fileSealed}, nonce...), nonce, data, fileAD(runID, name))
+}
+
+func openFile(aead cipher.AEAD, runID int64, name string, b []byte) ([]byte, error) {
+	switch {
+	case len(b) > 0 && b[0] == filePlain:
+		return b[1:], nil
+	case len(b) == 0 || b[0] != fileSealed:
+		return nil, errors.New("damaged")
+	case aead == nil:
+		return nil, ErrNoKey
+	case len(b) < 1+aead.NonceSize():
+		return nil, errors.New("damaged")
+	}
+	n := 1 + aead.NonceSize()
+	plain, err := aead.Open(nil, b[1:n], b[n:], fileAD(runID, name))
+	if err != nil {
+		return nil, errors.New("the credentials key " + errWrongKey)
+	}
+	return plain, nil
+}
+
+// SaveRunFile keeps a file a run made, such as its saved plan, in the
+// database, sealed when there's a credentials key.
+func (s *Store) SaveRunFile(ctx context.Context, runID int64, name string, data []byte) error {
+	_, err := s.db.ExecContext(ctx, "INSERT INTO run_files VALUES (?, ?, ?) ON CONFLICT (run_id, name) DO UPDATE SET data = excluded.data",
+		runID, name, sealFile(s.aead, runID, name, data))
+	return err
+}
+
+// RunFile returns a file SaveRunFile kept, or ErrNotFound.
+func (s *Store) RunFile(ctx context.Context, runID int64, name string) ([]byte, error) {
+	var b []byte
+	err := s.db.QueryRowContext(ctx, "SELECT data FROM run_files WHERE run_id = ? AND name = ?", runID, name).Scan(&b)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return openFile(s.aead, runID, name, b)
+}
+
+// HasRunFile says whether SaveRunFile kept run runID's file name.
+func (s *Store) HasRunFile(ctx context.Context, runID int64, name string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM run_files WHERE run_id = ? AND name = ?", runID, name).Scan(&n)
+	return n > 0, err
+}
+
+// resealFiles re-seals every sealed run file from old to next, inside
+// RotateKey's transaction. Only PostgreSQL keeps run files.
+func resealFiles(ctx context.Context, tx *tx, old, next cipher.AEAD) error {
+	type row struct {
+		runID int64
+		name  string
+		b     []byte
+	}
+	var all []row
+	rows, err := tx.QueryContext(ctx, "SELECT run_id, name, data FROM run_files WHERE get_byte(data, 0) = ?", fileSealed)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.runID, &r.name, &r.b); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range all {
+		plain, err := openFile(old, r.runID, r.name, r.b)
+		if err != nil {
+			return fmt.Errorf("run %d's %s won't open: %w", r.runID, r.name, err)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE run_files SET data = ? WHERE run_id = ? AND name = ?", sealFile(next, r.runID, r.name, plain), r.runID, r.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SharedKey returns the random 32-byte key called name that every
+// instance on the database shares, making it the first time it's asked
+// for.
+func (s *Store) SharedKey(ctx context.Context, name string) ([]byte, error) {
+	key := make([]byte, 32)
+	rand.Read(key)
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO shared_keys VALUES (?, ?) ON CONFLICT (name) DO NOTHING", name, key); err != nil {
+		return nil, err
+	}
+	err := s.db.QueryRowContext(ctx, "SELECT value FROM shared_keys WHERE name = ?", name).Scan(&key)
+	return key, err
+}
