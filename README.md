@@ -4,7 +4,7 @@ A web UI for [Conn3x](https://conn3x.org). You point it at a Git repository with
 
 It's one binary. It runs the `conn3x` CLI as a child process for every run and reads the `-json` stream through [conn3x-exec](https://github.com/conn3xorg/conn3x-exec), so a run here and a run in your terminal can't drift apart, and each project pins its own Conn3x.
 
-This is the second slice of the design in [conn3xorg/conn3x#525](https://github.com/conn3xorg/conn3x/issues/525). Expect it to change.
+**Experimental.** This is the second slice of the design in [conn3xorg/conn3x#525](https://github.com/conn3xorg/conn3x/issues/525), so its settings and pages may change between releases. Try it on a project you can rebuild first. [Maturity](https://docs.conn3x.org/reference/maturity) says what the word means.
 
 ## Install
 
