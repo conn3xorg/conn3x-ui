@@ -237,14 +237,16 @@ func ValidateWebhookURL(u string) error {
 // apply a person started needs attention. Link is the run's path on the
 // UI. Text is a one-line summary, for chat webhooks that read a text field.
 type Notification struct {
-	Project string    `json:"project"`
-	RunID   int64     `json:"run_id"`
-	Status  string    `json:"status"`
-	Outcome string    `json:"outcome"`
-	Link    string    `json:"link"`
-	Hosts   []string  `json:"hosts"`
-	Time    time.Time `json:"time"`
-	Text    string    `json:"text"`
+	Project string   `json:"project"`
+	RunID   int64    `json:"run_id"`
+	Status  string   `json:"status"`
+	Outcome string   `json:"outcome"`
+	Link    string   `json:"link"`
+	Hosts   []string `json:"hosts"`
+	// Limit is the host pattern the run was limited to, if any.
+	Limit string    `json:"limit,omitempty"`
+	Time  time.Time `json:"time"`
+	Text  string    `json:"text"`
 	// URL is Link in full, when the UI was started with -public-url.
 	URL string `json:"url,omitempty"`
 }
@@ -279,11 +281,11 @@ func (r *Runner) eventHosts(ctx context.Context, id int64) []string {
 	return runHosts(Group(lines))
 }
 
-func (r *Runner) sendNotification(p store.Project, id int64, status, outcome string, hosts []string, text string) {
+func (r *Runner) sendNotification(p store.Project, id int64, status, outcome, limit string, hosts []string, text string) {
 	if hosts == nil {
 		hosts = []string{}
 	}
-	n := Notification{Project: p.Name, RunID: id, Status: status, Outcome: outcome, Link: fmt.Sprintf("/runs/%d", id), Hosts: hosts, Time: time.Now().UTC(), Text: text}
+	n := Notification{Project: p.Name, RunID: id, Status: status, Outcome: outcome, Link: fmt.Sprintf("/runs/%d", id), Hosts: hosts, Limit: limit, Time: time.Now().UTC(), Text: text}
 	r.withURL(&n)
 	r.deliver(p, n)
 }
@@ -312,7 +314,7 @@ func (r *Runner) notify(id int64, p store.Project) {
 	} else {
 		text = fmt.Sprintf("Conn3x: %s drifted on %s (run %d)", p.Name, strings.Join(hosts, ", "), id)
 	}
-	r.sendNotification(p, id, rn.Status, rn.Outcome, hosts, text)
+	r.sendNotification(p, id, rn.Status, rn.Outcome, rn.Limit, hosts, text)
 }
 
 // notifyPlan posts a finished plan to p's webhook and email when it has
@@ -334,7 +336,7 @@ func (r *Runner) notifyPlan(id int64, p store.Project) {
 		if rn.CreatedByName.String != "" {
 			text = fmt.Sprintf("Conn3x: %s's plan of %s failed (run %d)", rn.CreatedByName.String, p.Name, id)
 		}
-		r.sendNotification(p, id, store.StatusFailed, "", hosts, text)
+		r.sendNotification(p, id, store.StatusFailed, "", rn.Limit, hosts, text)
 	case store.StatusSucceeded:
 		lines, _, err := r.Store.Events(bg, id)
 		if err != nil {
@@ -349,7 +351,7 @@ func (r *Runner) notifyPlan(id int64, p store.Project) {
 		if rn.CreatedByName.String != "" {
 			text = fmt.Sprintf("Conn3x: %s has a plan by %s waiting for approval (run %d)", p.Name, rn.CreatedByName.String, id)
 		}
-		r.sendNotification(p, id, store.StatusSucceeded, "waiting", runHosts(res), text)
+		r.sendNotification(p, id, store.StatusSucceeded, "waiting", rn.Limit, runHosts(res), text)
 	}
 }
 
@@ -370,7 +372,7 @@ func (r *Runner) notifyApply(id int64, p store.Project) {
 	if who != "" {
 		text = fmt.Sprintf("Conn3x: %s's apply to %s failed (run %d)", who, p.Name, id)
 	}
-	r.sendNotification(p, id, store.StatusFailed, "", hosts, text)
+	r.sendNotification(p, id, store.StatusFailed, "", rn.Limit, hosts, text)
 }
 
 // deliver sends n to p's webhook and to its email addresses, whichever it
@@ -391,6 +393,9 @@ func (r *Runner) deliver(p store.Project, n Notification) {
 	to, err := mail.ParseAddresses(p.NotifyEmail)
 	if err == nil {
 		body := n.Text + "\n"
+		if n.Limit != "" {
+			body += "\nLimit: " + n.Limit + "\n"
+		}
 		if len(n.Hosts) > 0 {
 			body += "\nHosts: " + strings.Join(n.Hosts, ", ") + "\n"
 		}

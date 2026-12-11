@@ -223,12 +223,37 @@ func TestNotifyPlanAndApply(t *testing.T) {
 		n := ns[0]
 		wantText := fmt.Sprintf("Conn3x: web has a plan by alice waiting for approval (run %d)", planID)
 		if n.Project != "web" || n.RunID != planID || n.Status != store.StatusSucceeded || n.Outcome != "waiting" ||
-			n.Link != fmt.Sprintf("/runs/%d", planID) || !slices.Equal(n.Hosts, []string{"web1"}) || n.Text != wantText {
+			n.Link != fmt.Sprintf("/runs/%d", planID) || !slices.Equal(n.Hosts, []string{"web1"}) || n.Limit != "" || n.Text != wantText {
 			t.Errorf("unexpected notification: %+v", n)
 		}
 		emails := mailer.take()
-		if len(emails) != 1 || !strings.Contains(emails[0], wantText) || !strings.Contains(emails[0], "Hosts: web1") {
-			t.Errorf("unexpected emails: %q", emails)
+		wantEmail := fmt.Sprintf("ops@example.com|%s|%s\n\nHosts: web1\n\nRun %d: /runs/%d\n", wantText, wantText, planID, planID)
+		if len(emails) != 1 || emails[0] != wantEmail {
+			t.Errorf("unexpected emails: %q, want %q", emails, wantEmail)
+		}
+	})
+
+	t.Run("limited plan with changes includes limit in webhook and email", func(t *testing.T) {
+		p := newProject("web-lim", "plan_changes", "ops@example.com")
+		planID, err := runner.StartPlan(ctx, p, aliceID, nil, "web1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner.Wait()
+
+		ns := takeWebhooks()
+		if len(ns) != 1 {
+			t.Fatalf("got %d webhooks, want 1: %+v", len(ns), ns)
+		}
+		n := ns[0]
+		wantText := fmt.Sprintf("Conn3x: web-lim has a plan by alice waiting for approval (run %d)", planID)
+		if n.Limit != "web1" || n.Text != wantText || !slices.Equal(n.Hosts, []string{"web1"}) {
+			t.Errorf("unexpected notification: %+v", n)
+		}
+		emails := mailer.take()
+		wantEmail := fmt.Sprintf("ops@example.com|%s|%s\n\nLimit: web1\n\nHosts: web1\n\nRun %d: /runs/%d\n", wantText, wantText, planID, planID)
+		if len(emails) != 1 || emails[0] != wantEmail {
+			t.Errorf("unexpected emails: %q, want %q", emails, wantEmail)
 		}
 	})
 
@@ -294,6 +319,62 @@ func TestNotifyPlanAndApply(t *testing.T) {
 		if n.RunID != applyID || n.Status != store.StatusFailed || n.Outcome != "" ||
 			n.Link != fmt.Sprintf("/runs/%d", applyID) || !slices.Equal(n.Hosts, []string{"web1"}) || n.Text != wantText {
 			t.Errorf("unexpected notification: %+v", n)
+		}
+	})
+
+	t.Run("limited failed plan and apply carry limit", func(t *testing.T) {
+		pFail := newProject("broken-lim", "plan_fail", "ops@example.com")
+		planID, err := runner.StartPlan(ctx, pFail, aliceID, nil, "web*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner.Wait()
+
+		ns := takeWebhooks()
+		if len(ns) != 1 || ns[0].Limit != "web*" {
+			t.Fatalf("failed plan webhook = %+v, want Limit=web*", ns)
+		}
+		emails := mailer.take()
+		if len(emails) != 1 || !strings.Contains(emails[0], "\nLimit: web*\n") {
+			t.Errorf("failed plan email = %q, want Limit: web*", emails)
+		}
+
+		pApply := newProject("apply-lim", "apply_fail", "ops@example.com")
+		planID, err = runner.StartPlan(ctx, pApply, aliceID, nil, "web1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		runner.Wait()
+		takeWebhooks()
+		mailer.take()
+
+		plan, err := st.Run(ctx, planID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runner.StartApply(ctx, plan, pApply, aliceID); err != nil {
+			t.Fatal(err)
+		}
+		runner.Wait()
+
+		ns = takeWebhooks()
+		if len(ns) != 1 || ns[0].Limit != "web1" {
+			t.Fatalf("failed apply webhook = %+v, want Limit=web1", ns)
+		}
+		emails = mailer.take()
+		if len(emails) != 1 || !strings.Contains(emails[0], "\nLimit: web1\n") {
+			t.Errorf("failed apply email = %q, want Limit: web1", emails)
+		}
+
+		// Scheduled notifications also include the stored run limit when present.
+		runner.notifyScheduled(pApply, planID, store.StatusSucceeded, "waiting", "scheduled summary")
+		ns = takeWebhooks()
+		if len(ns) != 1 || ns[0].Limit != "web1" {
+			t.Fatalf("scheduled webhook = %+v, want Limit=web1", ns)
+		}
+		emails = mailer.take()
+		if len(emails) != 1 || !strings.Contains(emails[0], "\nLimit: web1\n") {
+			t.Errorf("scheduled email = %q, want Limit: web1", emails)
 		}
 	})
 

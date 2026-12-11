@@ -546,6 +546,21 @@ func TestPlanLimit(t *testing.T) {
 	if applyRow := regexp.MustCompile(fmt.Sprintf(`(?s)apply of %d.*?<td><code>web3</code></td>`, lastPlanID)); !applyRow.MatchString(history) {
 		t.Errorf("run history omits host limit on apply row:\n%s", history)
 	}
+
+	unlimitedPath, _ := startLimitedPlan("")
+	unlimitedID, _ := strconv.ParseInt(strings.TrimPrefix(unlimitedPath, "/runs/"), 10, 64)
+	_, projectPage := e.get(project)
+	for _, want := range []string{"<th>Limit</th>", "<code>web3</code>", "<code>web*</code>"} {
+		if !strings.Contains(projectPage, want) {
+			t.Errorf("project run list omits %q:\n%s", want, projectPage)
+		}
+	}
+	if applyRow := regexp.MustCompile(fmt.Sprintf(`(?s)apply of %d.*?<td><code>web3</code></td>`, lastPlanID)); !applyRow.MatchString(projectPage) {
+		t.Errorf("project run list omits host limit on apply row:\n%s", projectPage)
+	}
+	if unlimitedRow := regexp.MustCompile(fmt.Sprintf(`<tr><td><a href="/runs/%d">%d</a></td><td>plan</td><td class="status succeeded">succeeded</td><td></td>`, unlimitedID, unlimitedID)); !unlimitedRow.MatchString(projectPage) {
+		t.Errorf("project run list shows a limit on unlimited run %d:\n%s", unlimitedID, projectPage)
+	}
 	audit := strings.Join(auditLines(t, e.st), "\n")
 	for _, want := range []string{`limited to "web3"`, `limited to "web*"`, fmt.Sprintf(`apply run %d, of plan %d, limited to "web3"`, applyID, lastPlanID)} {
 		if !strings.Contains(audit, want) {

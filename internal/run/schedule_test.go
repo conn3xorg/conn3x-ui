@@ -74,10 +74,13 @@ func TestDue(t *testing.T) {
 
 func TestPostWebhook(t *testing.T) {
 	var got Notification
+	var raw string
 	var ct string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ct = r.Header.Get("Content-Type")
 		b, _ := io.ReadAll(r.Body)
+		raw = string(b)
+		got = Notification{}
 		json.Unmarshal(b, &got)
 		if r.URL.Path == "/fail" {
 			w.WriteHeader(500)
@@ -88,8 +91,16 @@ func TestPostWebhook(t *testing.T) {
 	if err := postWebhook(srv.URL+"/hook", n); err != nil {
 		t.Fatal(err)
 	}
-	if ct != "application/json" || got.RunID != 3 || got.Hosts[0] != "web1" || !got.Time.Equal(n.Time) {
-		t.Errorf("%s %+v", ct, got)
+	if ct != "application/json" || got.RunID != 3 || got.Hosts[0] != "web1" || !got.Time.Equal(n.Time) || got.Limit != "" || strings.Contains(raw, `"limit"`) {
+		t.Errorf("%s %+v %s", ct, got, raw)
+	}
+	limited := n
+	limited.Limit = "web1"
+	if err := postWebhook(srv.URL+"/hook", limited); err != nil {
+		t.Fatal(err)
+	}
+	if got.Limit != "web1" || !strings.Contains(raw, `"limit":"web1"`) {
+		t.Errorf("limited webhook = %+v %s", got, raw)
 	}
 	if err := postWebhook(srv.URL+"/fail", n); err == nil || !strings.Contains(err.Error(), "500") {
 		t.Errorf("500: %v", err)
