@@ -8,7 +8,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,6 +20,32 @@ import (
 
 	"github.com/conn3xorg/conn3x-ui/internal/store"
 )
+
+// A port that's taken fails start at once, with the listener's error,
+// after the schedule it started has stopped.
+func TestServePortTaken(t *testing.T) {
+	t.Setenv(keyEnv, "")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	data := t.TempDir()
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(l.Addr().String(), data, filepath.Join(data, "ui.db"), keySource{}, "", oidcConfig{}, githubConfig{}, nil, time.Hour, false, false)
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "bind") {
+			t.Errorf("serve on a taken port: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve on a taken port didn't return")
+	}
+}
 
 func TestRotateKeyCommand(t *testing.T) {
 	data, keys := t.TempDir(), t.TempDir()
