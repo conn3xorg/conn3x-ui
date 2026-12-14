@@ -427,6 +427,12 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 		r.note(id, "Error: "+msg)
 	}
 	finished := r.finish(id, status, msg)
+	// Ended in the store now, so a Cancel while the hosts are saved says
+	// there's nothing to cancel, as it will once done() has run, instead of
+	// cancelling a context nothing uses and logging it as cancelled.
+	r.mu.Lock()
+	delete(r.cancels, id)
+	r.mu.Unlock()
 	if finished {
 		if err := r.saveHosts(bg, id, p.ID); err != nil {
 			r.Log.Printf("run %d: %v", id, err)
