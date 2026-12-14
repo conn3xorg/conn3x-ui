@@ -474,6 +474,23 @@ func TestReapTells(t *testing.T) {
 	if ns, emails := w.take(), w.mailer.take(); len(ns) != 0 || len(emails) != 0 {
 		t.Errorf("told again: %+v %q", ns, emails)
 	}
+
+	// The UI starts stopping once Reap has ended a run: it's told anyway,
+	// as it's no longer an orphan and nobody else would tell it.
+	stopping, stop := context.WithCancel(ctx)
+	r = w.runner(t, stopping, st)
+	id = w.leave(t, st, alice)
+	if ended, err := st.EndOrphans(ctx, id, store.StatusFailed, ErrInstanceStopped.Error(), noteLine("Error: "+ErrInstanceStopped.Error())); err != nil || len(ended) != 1 {
+		t.Fatal(ended, err)
+	}
+	stop()
+	r.reaped(id)
+	if ns, emails := w.take(), w.mailer.take(); len(ns) != 1 || ns[0].RunID != id || len(emails) != 1 {
+		t.Errorf("reaped while stopping: %+v %q", ns, emails)
+	}
+	if !r.quiet(id) {
+		t.Error("a run the interrupt ended would be told while stopping")
+	}
 }
 
 // Two instances reaping the same stopped instance's runs at once tell each

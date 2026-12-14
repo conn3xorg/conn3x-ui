@@ -251,11 +251,23 @@ type Notification struct {
 
 var webhookClient = &http.Client{Timeout: 10 * time.Second}
 
-func (r *Runner) hasNotifier(p store.Project) bool {
-	if r.ctx != nil && r.ctx.Err() != nil {
+func (r *Runner) hasNotifier(id int64, p store.Project) bool {
+	if r.quiet(id) {
 		return false
 	}
 	return p.WebhookURL != "" || (p.NotifyEmail != "" && r.Mailer != nil)
+}
+
+// quiet says whether run id's notice is left unsent: once the UI is
+// stopping, a run its interrupt ended tells nobody, but one Reap ended is
+// told all the same, as nobody else ever will.
+func (r *Runner) quiet(id int64) bool {
+	if r.ctx == nil || r.ctx.Err() == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.reaping[id]
 }
 
 func runHosts(res Result) []string {
@@ -292,7 +304,7 @@ func (r *Runner) sendNotification(p store.Project, id int64, status, outcome str
 // or failed. A webhook that fails is logged, without its URL, and the run
 // stands as it ended.
 func (r *Runner) notify(id int64, p store.Project) {
-	if !r.hasNotifier(p) {
+	if !r.hasNotifier(id, p) {
 		return
 	}
 	bg := context.Background()
@@ -319,7 +331,7 @@ func (r *Runner) notify(id int64, p store.Project) {
 // changes waiting for approval, or when it failed. A plan with no
 // changes, or one that was cancelled, sends nothing.
 func (r *Runner) notifyPlan(id int64, p store.Project) {
-	if !r.hasNotifier(p) {
+	if !r.hasNotifier(id, p) {
 		return
 	}
 	bg := context.Background()
@@ -356,7 +368,7 @@ func (r *Runner) notifyPlan(id int64, p store.Project) {
 // notifyApply posts a finished apply to p's webhook and email when it
 // failed. A successful or cancelled apply sends nothing.
 func (r *Runner) notifyApply(id int64, p store.Project) {
-	if !r.hasNotifier(p) {
+	if !r.hasNotifier(id, p) {
 		return
 	}
 	bg := context.Background()
@@ -377,7 +389,7 @@ func (r *Runner) notifyApply(id int64, p store.Project) {
 // has. A failure is logged, never with the webhook's URL, and the run
 // stands as it ended.
 func (r *Runner) deliver(p store.Project, n Notification) {
-	if r.ctx != nil && r.ctx.Err() != nil {
+	if r.quiet(n.RunID) {
 		return
 	}
 	if p.WebhookURL != "" {

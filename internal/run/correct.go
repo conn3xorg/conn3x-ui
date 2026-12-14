@@ -213,7 +213,7 @@ func (r *Runner) correct(driftID int64, p store.Project) {
 
 // notifyScheduled posts what a scheduled plan or apply came to.
 func (r *Runner) notifyScheduled(p store.Project, id int64, status, outcome, text string) {
-	if !r.hasNotifier(p) {
+	if !r.hasNotifier(id, p) {
 		return
 	}
 	r.sendNotification(p, id, status, outcome, r.eventHosts(context.Background(), id), text)

@@ -119,6 +119,14 @@ func (r *Runner) Reap(ctx context.Context) {
 // reaped saves the hosts of run id, which Reap ended, and tells its
 // project as the run's own instance would have.
 func (r *Runner) reaped(id int64) {
+	r.mu.Lock()
+	r.reaping[id] = true
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		delete(r.reaping, id)
+		r.mu.Unlock()
+	}()
 	bg := context.Background()
 	rn, err := r.Store.Run(bg, id)
 	if err != nil {

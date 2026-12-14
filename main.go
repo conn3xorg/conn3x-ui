@@ -619,6 +619,7 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 	if err != nil {
 		return err
 	}
+	defer runner.Wait() // on every return, before st closes: Reap's notices may still be going out
 	runner.PublicURL = publicURL
 	runner.Retention = retention
 	runner.Sandbox = sandboxed

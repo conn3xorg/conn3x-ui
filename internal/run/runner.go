@@ -69,6 +69,8 @@ type Runner struct {
 	// splayed is when each project's due drift check starts, once its
 	// splay has picked a delay.
 	splayed map[int64]time.Time
+	// reaping are the runs Reap ended whose notices are on their way.
+	reaping map[int64]bool
 	// pruned is when step results past Retention were last removed.
 	pruned time.Time
 	// Retention is how long the fleet store keeps step results. The latest
@@ -84,7 +86,7 @@ type Runner struct {
 // instance's lease, as they'd then end its runs.
 func New(ctx context.Context, st *store.Store, dataDir string) (*Runner, error) {
 	r := &Runner{Store: st, DataDir: dataDir, Log: log.Default(), ctx: ctx,
-		locks: map[int64]*sync.Mutex{}, subs: map[int64]map[chan Line]struct{}{}, cancels: map[int64]context.CancelCauseFunc{}, hide: map[int64]*strings.Replacer{}, splayed: map[int64]time.Time{}, Retention: 90 * 24 * time.Hour, instance: st.Instance()}
+		locks: map[int64]*sync.Mutex{}, subs: map[int64]map[chan Line]struct{}{}, cancels: map[int64]context.CancelCauseFunc{}, hide: map[int64]*strings.Replacer{}, splayed: map[int64]time.Time{}, reaping: map[int64]bool{}, Retention: 90 * 24 * time.Hour, instance: st.Instance()}
 	if err := r.beat(); err != nil {
 		return nil, err
 	}
