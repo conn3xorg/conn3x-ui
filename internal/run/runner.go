@@ -426,15 +426,37 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 		status, msg = store.StatusFailed, r.scrub(id, err.Error())
 		r.note(id, "Error: "+msg)
 	}
-	finished, err := r.Store.FinishRun(bg, id, status, msg)
-	if err == nil && finished {
-		err = r.saveHosts(bg, id, p.ID)
-	}
-	if err != nil {
-		r.Log.Printf("run %d: %v", id, err)
+	finished := r.finish(id, status, msg)
+	if finished {
+		if err := r.saveHosts(bg, id, p.ID); err != nil {
+			r.Log.Printf("run %d: %v", id, err)
+		}
 	}
 	r.done(id)
 	return finished
+}
+
+// finish ends run id with status and msg, and says whether this call
+// ended it. When the database fails to answer, the update may still have
+// gone through, so it looks: the run ended as this call would end it is
+// this call's. Nothing else ends a run with this one's status and msg,
+// except a Cancel of a stopped instance's run, which tells nobody either.
+func (r *Runner) finish(id int64, status, msg string) bool {
+	bg := context.Background()
+	finished, err := r.Store.FinishRun(bg, id, status, msg)
+	if err == nil || finished {
+		if err != nil {
+			r.Log.Printf("run %d: %v", id, err)
+		}
+		return finished
+	}
+	r.Log.Printf("run %d: %v", id, err)
+	rn, err := r.Store.Run(bg, id)
+	if err != nil {
+		r.Log.Printf("run %d: %v", id, err)
+		return false
+	}
+	return rn.Status == status && rn.Error == msg
 }
 
 // saveHosts records how run id of project projectID came out on each host
