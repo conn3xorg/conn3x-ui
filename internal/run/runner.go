@@ -477,6 +477,9 @@ func (r *Runner) saveHosts(ctx context.Context, id, projectID int64) error {
 // done tells the run's readers it has finished.
 func (r *Runner) done(id int64) {
 	r.mu.Lock()
+	// Before anyone hears it's done, so a Cancel after that finds nothing
+	// to cancel and says so, instead of cancelling a run that has ended.
+	delete(r.cancels, id)
 	for ch := range r.subs[id] {
 		ch <- Line{Done: true}
 		close(ch)
