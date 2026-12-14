@@ -247,7 +247,7 @@ Git gets the credentials too, so a project can bring its own deploy key: a file 
 ## What a plan does
 
 1. Writes the project's credentials into a private directory under `-data`, then `git clone --depth 1 --branch REF URL` into another.
-2. `conn3x init -input=false`, then `conn3x plan -input=false -out=plan.bin`, both with `-json`.
+2. `conn3x init -input=false`, then `conn3x plan -input=false -out=plan.bin`, both with `-json`. Fill in **Limit hosts** (optional) with a Conn3x host pattern such as `web3`, `web*` or `web,!web3` to pass `-limit=<pattern>` and restrict the plan to matching hosts; the limit is validated server-side (up to 1,024 characters, cannot start with `-` or contain control/non-printable characters) and carried over when the plan is applied.
 3. Every line of the stream goes to the database and to your browser as it arrives.
 4. When it's done, the page groups the planned actions by host, then by `circuit.step`.
 5. `plan.bin` is kept under `DATA/runs/ID/`, ready for Apply.
@@ -476,13 +476,13 @@ The facts are what the circuits read: for a package list, the project's circuit 
 A pipeline that merges to main can start a plan and link to it, and a release script can check for drift after a deploy. Make the token with the **run** scope. A **read** token, the default and what every token made before this was, gets 405 on any `POST`.
 
 ```sh
-# A plan, with values for the variables the project's plans may take
-curl -X POST -H "$H" -d '{"variables": {"app_version": "1.4.2"}}' https://conn3x.example.com/api/v1/projects/3/plan
+# A plan, with values for the variables the project's plans may take and an optional host limit
+curl -X POST -H "$H" -d '{"variables": {"app_version": "1.4.2"}, "limit": "web*"}' https://conn3x.example.com/api/v1/projects/3/plan
 # A drift check, which only looks
 curl -X POST -H "$H" https://conn3x.example.com/api/v1/projects/3/drift
 ```
 
-Each answers `201` with `{"run_id": 42, "url": "/runs/42"}`, a full URL when the UI has `-public-url`. The body is optional; `variables` are held to the project's list exactly as the plan form's are, so a name not on it, or a value with a newline, is a `400` and starts nothing.
+Each answers `201` with `{"run_id": 42, "url": "/runs/42"}`, a full URL when the UI has `-public-url`. The body is optional; `variables` are held to the project's list and `limit` is validated against the same Conn3x host pattern rules as the plan form (blank or omitted runs every host), so a name not on the list, a variable value with a newline, or an invalid `limit` returns `400` and starts nothing. Drift checks ignore any body and take no limit, and applying a plan keeps the plan's original limit.
 
 A run token acts as you, with your role on each project when it's used: it starts a plan or a drift check only where you're a planner or above, so a viewer's token can't, and if your role is taken away or your account disabled, so is the token's. Pick a project under **Run on** and the token starts runs there and nowhere else, even where you're a planner; that's the safer choice for a pipeline that only deploys one thing. It still reads the API as you. There's no route that applies: a plan a token starts waits for someone with the right role to approve it here, as any plan does. The audit log has who made each token and with what scope, and each run a token starts, naming the token and the user it acts for.
 
@@ -493,10 +493,10 @@ Use the `run_id` returned when you start a plan or drift check. A **read** or **
 ```sh
 # In a bounded CI polling loop, check whether the stored run has finished.
 curl -fsS -H "$H" "https://conn3x.example.com/api/v1/runs/$RUN_ID" |
-  jq '{status, outcome, changes, started_at, finished_at, url}'
+  jq '{status, outcome, limit, changes, started_at, finished_at, url}'
 ```
 
-The run page and API use the same statuses: `queued`, `running`, `succeeded`, `failed`, and `cancelled`. A finished drift check can also have an `outcome` of `drift` or `clean`. A successful plan isn't an approval or an apply. Timestamps are null until set. `changes` is absent while the run is queued or running, or when it finished without a summary. An explicit `{"add":0,"change":0,"destroy":0,"import":0}` means a summary was recorded with those counts.
+The run page and API use the same statuses: `queued`, `running`, `succeeded`, `failed`, and `cancelled`. A finished drift check can also have an `outcome` of `drift` or `clean`. A successful plan isn't an approval or an apply. `limit` is included when the run has a host limit (such as `"web*"`) and omitted for unlimited runs. Timestamps are null until set. `changes` is absent while the run is queued or running, or when it finished without a summary. An explicit `{"add":0,"change":0,"destroy":0,"import":0}` means a summary was recorded with those counts.
 
 ## Trust model
 

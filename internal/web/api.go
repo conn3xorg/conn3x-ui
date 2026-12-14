@@ -119,6 +119,9 @@ func (s *Server) apiRunStatus(w http.ResponseWriter, r *http.Request) {
 	if rn.Outcome != "" {
 		out["outcome"] = rn.Outcome
 	}
+	if rn.Limit != "" {
+		out["limit"] = rn.Limit
+	}
 	if rn.Finished() {
 		lines, _, err := s.Store.Events(ctx, rn.ID)
 		if err != nil {
@@ -153,8 +156,9 @@ func (s *Server) apiDrift(w http.ResponseWriter, r *http.Request) {
 // apiStart starts a plan or a drift check of a project, as the user the
 // token acts for, with their role on it now: planner or above, as in the
 // browser. A token bound to a project starts runs only there. A plan may
-// take {"variables": {...}}, held to the project's list as in the browser.
-// Nothing here applies: a plan still waits for someone to approve it.
+// take {"variables": {...}, "limit": "..."}, held to the project's list
+// and Conn3x's host pattern grammar as in the browser. Nothing here applies:
+// a plan still waits for someone to approve it.
 func (s *Server) apiStart(w http.ResponseWriter, r *http.Request, kind string) {
 	se := sess(r)
 	if se.api.ProjectID != 0 && se.api.ProjectID != id(r) {
@@ -181,21 +185,31 @@ func (s *Server) apiStart(w http.ResponseWriter, r *http.Request, kind string) {
 	}
 	var body struct {
 		Variables map[string]string `json:"variables"`
+		Limit     string            `json:"limit"`
 	}
+	limit := ""
 	if kind == store.KindPlan {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAPIBody))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			apiError(w, http.StatusBadRequest, "the body is JSON, such as {\"variables\": {\"app_version\": \"1.4.2\"}}, or empty: "+err.Error())
+			apiError(w, http.StatusBadRequest, "the body is JSON, such as {\"variables\": {\"app_version\": \"1.4.2\"}, \"limit\": \"web*\"}, or empty: "+err.Error())
+			return
+		}
+		limit, err = run.ValidatePlanLimit(body.Limit)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
 	var runID int64
 	detail := ""
 	if kind == store.KindPlan {
-		runID, err = s.Runner.StartPlan(r.Context(), p, se.user.ID, body.Variables, "")
+		runID, err = s.Runner.StartPlan(r.Context(), p, se.user.ID, body.Variables, limit)
 		if env, _ := run.PlanVarEnv(p, body.Variables); len(env) > 0 {
 			detail = fmt.Sprintf(" with %q", env)
+		}
+		if limit != "" {
+			detail += fmt.Sprintf(", limited to %q", limit)
 		}
 	} else {
 		runID, err = s.Runner.StartDrift(r.Context(), p, se.user.ID)

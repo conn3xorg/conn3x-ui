@@ -228,8 +228,34 @@ func TestRunTokens(t *testing.T) {
 	}
 	rn, _ := e.st.Run(ctx, int64(runID))
 	in, _ := e.st.RunEventInput(ctx, int64(runID))
-	if rn.Kind != store.KindPlan || rn.CreatedBy.Int64 != patID || strings.Join(in.Env, ",") != "TF_VAR_app_version=1.4.2" {
+	if rn.Kind != store.KindPlan || rn.CreatedBy.Int64 != patID || rn.Limit != "" || strings.Join(in.Env, ",") != "TF_VAR_app_version=1.4.2" {
 		t.Errorf("run %+v, env %q", rn, in.Env)
+	}
+
+	// A run token can also pass a valid host limit when starting a plan.
+	code, out = apiPost(t, e.base, "/api/v1"+web+"/plan", runTok, `{"variables": {"app_version": "1.4.2"}, "limit": " web* "}`)
+	limitedRunID, _ := out["run_id"].(float64)
+	if code != http.StatusCreated || limitedRunID == 0 {
+		t.Fatalf("limited plan with a run token: %d %v", code, out)
+	}
+	limRn, _ := e.st.Run(ctx, int64(limitedRunID))
+	limIn, _ := e.st.RunEventInput(ctx, int64(limitedRunID))
+	if limRn.Kind != store.KindPlan || limRn.Limit != "web*" || limIn.Limit != "web*" {
+		t.Errorf("limited run = %+v, input = %+v", limRn, limIn)
+	}
+
+	// A whitespace-only limit starts an unlimited plan.
+	code, out = apiPost(t, e.base, "/api/v1"+web+"/plan", runTok, `{"limit": "   "}`)
+	blankLimID, _ := out["run_id"].(float64)
+	if blankRn, _ := e.st.Run(ctx, int64(blankLimID)); code != http.StatusCreated || blankLimID == 0 || blankRn.Limit != "" {
+		t.Fatalf("blank-limit plan = %d %v %+v", code, out, blankRn)
+	}
+
+	// Existing token restrictions stay intact even when a limit is supplied.
+	for _, body := range []string{`{"limit": "web1"}`, `{"limit": "web["}`} {
+		if code, _ := apiPost(t, e.base, "/api/v1"+web+"/plan", readTok, body); code != http.StatusMethodNotAllowed {
+			t.Errorf("limited plan with a read token (%s): %d, want 405", body, code)
+		}
 	}
 
 	// Nothing is started by a request it refuses.
@@ -238,15 +264,23 @@ func TestRunTokens(t *testing.T) {
 		path, tok, body string
 		want            int
 	}{
-		"a variable not on the list": {"/api/v1" + web + "/plan", runTok, `{"variables": {"TF_CLI_ARGS": "-x"}}`, 400},
-		"a control character":        {"/api/v1" + web + "/plan", runTok, `{"variables": {"app_version": "1\n2"}}`, 400},
-		"an unknown field":           {"/api/v1" + web + "/plan", runTok, `{"vars": {}}`, 400},
-		"not JSON":                   {"/api/v1" + web + "/plan", runTok, `app_version=1`, 400},
-		"only a viewer there":        {"/api/v1" + db + "/plan", runTok, ``, 403},
-		"drift as only a viewer":     {"/api/v1" + db + "/drift", runTok, ``, 403},
-		"bound to another project":   {"/api/v1" + db + "/drift", boundTok, ``, 403},
-		"no such project":            {"/api/v1/projects/999/plan", runTok, ``, 404},
-		"apply":                      {"/api/v1/runs/" + strconv.Itoa(int(runID)) + "/apply", runTok, ``, 404},
+		"a variable not on the list":  {"/api/v1" + web + "/plan", runTok, `{"variables": {"TF_CLI_ARGS": "-x"}}`, 400},
+		"a control character":         {"/api/v1" + web + "/plan", runTok, `{"variables": {"app_version": "1\n2"}}`, 400},
+		"invalid limit glob":          {"/api/v1" + web + "/plan", runTok, `{"limit": "web["}`, 400},
+		"limit starting with dash":    {"/api/v1" + web + "/plan", runTok, `{"limit": "-input=false"}`, 400},
+		"limit with control char":     {"/api/v1" + web + "/plan", runTok, `{"limit": "web1\nweb2"}`, 400},
+		"non-string limit":            {"/api/v1" + web + "/plan", runTok, `{"limit": 123}`, 400},
+		"an unknown field":            {"/api/v1" + web + "/plan", runTok, `{"vars": {}}`, 400},
+		"not JSON":                    {"/api/v1" + web + "/plan", runTok, `app_version=1`, 400},
+		"only a viewer there":         {"/api/v1" + db + "/plan", runTok, ``, 403},
+		"viewer with invalid limit":   {"/api/v1" + db + "/plan", runTok, `{"limit": "web["}`, 403},
+		"drift as only a viewer":      {"/api/v1" + db + "/drift", runTok, ``, 403},
+		"bound to another project":    {"/api/v1" + db + "/drift", boundTok, ``, 403},
+		"bound project with limit":    {"/api/v1" + db + "/plan", boundTok, `{"limit": "web1"}`, 403},
+		"bound project invalid limit": {"/api/v1" + db + "/plan", boundTok, `{"limit": "web["}`, 403},
+		"no such project":             {"/api/v1/projects/999/plan", runTok, ``, 404},
+		"apply":                       {"/api/v1/runs/" + strconv.Itoa(int(runID)) + "/apply", runTok, ``, 404},
+		"apply cannot override limit": {"/api/v1/runs/" + strconv.Itoa(int(limitedRunID)) + "/apply", runTok, `{"limit": "all"}`, 404},
 	} {
 		if code, out := apiPost(t, e.base, c.path, c.tok, c.body); code != c.want {
 			t.Errorf("%s: %d %v, want %d", name, code, out, c.want)
@@ -263,10 +297,10 @@ func TestRunTokens(t *testing.T) {
 		t.Errorf("%d runs started by refused requests", n-before)
 	}
 
-	// The bound token starts a drift check on its own project.
-	code, out = apiPost(t, e.base, "/api/v1"+web+"/drift", boundTok, "")
+	// The bound token starts a drift check on its own project; drift checks take no limit.
+	code, out = apiPost(t, e.base, "/api/v1"+web+"/drift", boundTok, `{"limit": "web1"}`)
 	driftID, _ := out["run_id"].(float64)
-	if rn, _ := e.st.Run(ctx, int64(driftID)); code != http.StatusCreated || rn.Kind != store.KindDrift {
+	if rn, _ := e.st.Run(ctx, int64(driftID)); code != http.StatusCreated || rn.Kind != store.KindDrift || rn.Limit != "" {
 		t.Errorf("drift with a bound token: %d %v %+v", code, out, rn)
 	}
 
@@ -279,12 +313,15 @@ func TestRunTokens(t *testing.T) {
 			t.Errorf("token of a demoted planner: %d, want 403", code)
 		}
 	}
-	// Removed from the project, likewise.
+	// Removed from the project, likewise, including before limit validation.
 	if err := e.st.SetRole(ctx, webID, patID, ""); err != nil {
 		t.Fatal(err)
 	}
 	if code, _ := apiPost(t, e.base, "/api/v1"+web+"/drift", runTok, ""); code != http.StatusForbidden {
 		t.Errorf("token of a removed user: %d, want 403", code)
+	}
+	if code, _ := apiPost(t, e.base, "/api/v1"+web+"/plan", runTok, `{"limit": "web["}`); code != http.StatusForbidden {
+		t.Errorf("removed user plan with invalid limit: %d, want 403", code)
 	}
 
 	// A session cookie without a token still needs the CSRF token, even
@@ -309,6 +346,7 @@ func TestRunTokens(t *testing.T) {
 		"pat  api token create: ci, 30 days, run",
 		"pat web api token create: web-ci, 30 days, run on web",
 		`pat web plan: run ` + strconv.Itoa(int(runID)) + ` with ["TF_VAR_app_version=1.4.2"], by API token "ci"`,
+		`pat web plan: run ` + strconv.Itoa(int(limitedRunID)) + ` with ["TF_VAR_app_version=1.4.2"], limited to "web*", by API token "ci"`,
 		`pat web drift check: run ` + strconv.Itoa(int(driftID)) + `, by API token "web-ci"`,
 	} {
 		if !strings.Contains(joined, want) {
@@ -371,6 +409,9 @@ func TestAPIRunStatus(t *testing.T) {
 	if _, found := out["changes"]; found || out["started_at"] != nil || out["finished_at"] != nil {
 		t.Fatalf("queued run has a result or timestamps: %+v", out)
 	}
+	if _, found := out["limit"]; found {
+		t.Fatalf("unlimited run unexpectedly includes limit: %+v", out)
+	}
 	_, err = e.st.StartRun(ctx, runID)
 	check(err)
 	_, err = e.st.AppendEvent(ctx, runID, []byte(`{"type":"change_summary","changes":{"add":2,"change":1,"remove":3,"operation":"plan"}}`))
@@ -398,6 +439,22 @@ func TestAPIRunStatus(t *testing.T) {
 		if change[key] != float64(0) {
 			t.Fatalf("explicit empty summary not reported: %+v", out)
 		}
+	}
+
+	// Limited plans and their applies expose limit in the run status JSON.
+	limPlanID, err := e.st.CreatePlanRun(ctx, projectID, 1, nil, "web*")
+	check(err)
+	code, limOut := get("/runs/"+strconv.FormatInt(limPlanID, 10), readTok)
+	if code != http.StatusOK || limOut["limit"] != "web*" {
+		t.Fatalf("limited plan status = %d %+v, want limit=web*", code, limOut)
+	}
+	_, err = e.st.FinishRun(ctx, limPlanID, store.StatusSucceeded, "")
+	check(err)
+	limApplyID, err := e.st.CreateApply(ctx, limPlanID, 1)
+	check(err)
+	code, applyOut := get("/runs/"+strconv.FormatInt(limApplyID, 10), readTok)
+	if code != http.StatusOK || applyOut["limit"] != "web*" {
+		t.Fatalf("limited apply status = %d %+v, want inherited limit=web*", code, applyOut)
 	}
 
 	check(e.st.SetRole(ctx, projectID, 2, ""))
