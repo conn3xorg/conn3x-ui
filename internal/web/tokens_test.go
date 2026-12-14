@@ -380,7 +380,8 @@ func TestAPIRunStatus(t *testing.T) {
 		t.Fatalf("running run has an unexpected result or timestamps: %+v", out)
 	}
 
-	check(e.st.FinishRun(ctx, runID, store.StatusSucceeded, ""))
+	_, err = e.st.FinishRun(ctx, runID, store.StatusSucceeded, "")
+	check(err)
 	for _, tok := range []string{runTok, readTok} {
 		out = readState(tok, store.StatusSucceeded)
 		change, _ := out["changes"].(map[string]any)

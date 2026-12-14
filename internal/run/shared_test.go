@@ -6,11 +6,20 @@ package run
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -357,5 +366,161 @@ func TestInstanceLease(t *testing.T) {
 	r.Leave()
 	if ok, _ := st.Lease(context.Background(), name, "next", time.Hour); !ok {
 		t.Error("its lease stayed after it left")
+	}
+}
+
+// reapWatch is a project with a webhook and email that hear about its
+// runs, and a way to leave a plan of it as a stopped instance would.
+type reapWatch struct {
+	p      store.Project
+	mailer *fakeMailer
+	mu     sync.Mutex
+	hooks  []Notification
+}
+
+func newReapWatch(t *testing.T, st *store.Store) *reapWatch {
+	t.Helper()
+	w := &reapWatch{mailer: &fakeMailer{}}
+	hook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var n Notification
+		if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+			t.Errorf("decode webhook: %v", err)
+		}
+		w.mu.Lock()
+		w.hooks = append(w.hooks, n)
+		w.mu.Unlock()
+	}))
+	t.Cleanup(hook.Close)
+	w.p = store.Project{Name: "web", GitURL: "https://example.com/r.git", GitRef: "main", Path: ".", Conn3xPath: "conn3x", WebhookURL: hook.URL, NotifyEmail: "ops@example.com"}
+	var err error
+	if w.p.ID, err = st.CreateProject(context.Background(), w.p); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// leave starts a plan of w's project on st, by userID, with a line naming
+// host web1, and returns it. Nothing runs it.
+func (w *reapWatch) leave(t *testing.T, st *store.Store, userID int64) int64 {
+	t.Helper()
+	ctx := context.Background()
+	id, err := st.CreateRun(ctx, w.p.ID, store.KindPlan, userID)
+	if err == nil {
+		_, err = st.StartRun(ctx, id)
+	}
+	if err == nil {
+		_, err = st.AppendEvent(ctx, id, []byte(`{"@level":"info","@message":"planned","type":"planned_change","change":{"resource":{"addr":"conn3x_command.box__build[\"web1\"]","resource_type":"conn3x_command","resource_name":"box__build","conn3x":{"circuit":"box","step":"build","host":"web1"}},"action":"create"}}`))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func (w *reapWatch) take() []Notification {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := w.hooks
+	w.hooks = nil
+	return out
+}
+
+func (w *reapWatch) runner(t *testing.T, ctx context.Context, st *store.Store) *Runner {
+	t.Helper()
+	r := mustNew(t, ctx, st, t.TempDir())
+	r.Log = log.New(io.Discard, "", 0)
+	r.Mailer = w.mailer
+	return r
+}
+
+// A run Reap ends tells its project's webhook and email what a plan that
+// failed by itself would, and records its hosts; reaping again tells
+// nobody twice.
+func TestReapTells(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "ui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	w := newReapWatch(t, st)
+	alice, err := st.CreateUser(ctx, "alice", "password123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := w.leave(t, st, alice)
+	r := w.runner(t, ctx, st)
+	r.Reap(ctx)
+	r.Wait()
+
+	text := fmt.Sprintf("Conn3x: alice's plan of web failed (run %d)", id)
+	ns := w.take()
+	if len(ns) != 1 {
+		t.Fatalf("got %d webhooks, want 1: %+v", len(ns), ns)
+	}
+	if n := ns[0]; n.Project != "web" || n.RunID != id || n.Status != store.StatusFailed || n.Outcome != "" ||
+		n.Link != fmt.Sprintf("/runs/%d", id) || !slices.Equal(n.Hosts, []string{"web1"}) || n.Text != text {
+		t.Errorf("unexpected notification: %+v", n)
+	}
+	if emails := w.mailer.take(); len(emails) != 1 || !strings.Contains(emails[0], text) || !strings.Contains(emails[0], "Hosts: web1") {
+		t.Errorf("unexpected emails: %q", emails)
+	}
+	if runs, err := st.History(ctx, store.Filter{Host: "web1"}, 10, 0); err != nil || len(runs) != 1 || runs[0].ID != id {
+		t.Errorf("web1's runs: %v, %v", runs, err)
+	}
+
+	r.Reap(ctx)
+	r.Wait()
+	if ns, emails := w.take(), w.mailer.take(); len(ns) != 0 || len(emails) != 0 {
+		t.Errorf("told again: %+v %q", ns, emails)
+	}
+}
+
+// Two instances reaping the same stopped instance's runs at once tell each
+// run's project once, and the stopped instance, should it come back,
+// can't finish them again.
+func TestReapTellsOnce(t *testing.T) {
+	sts := sharedStores(t, 3)
+	gone := sts[2] // no runner, as if it had stopped
+	shortLeases(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	w := newReapWatch(t, sts[0])
+	a, b := w.runner(t, ctx, sts[0]), w.runner(t, ctx, sts[1])
+	var ids []int64
+	for range 8 {
+		ids = append(ids, w.leave(t, gone, 0))
+	}
+
+	start := make(chan struct{})
+	var reapers sync.WaitGroup
+	for _, r := range []*Runner{a, b, a, b} {
+		reapers.Go(func() {
+			<-start
+			r.Reap(ctx)
+		})
+	}
+	close(start)
+	reapers.Wait()
+	a.Wait()
+	b.Wait()
+
+	told := map[int64]int{}
+	for _, n := range w.take() {
+		told[n.RunID]++
+	}
+	for _, id := range ids {
+		if told[id] != 1 {
+			t.Errorf("run %d told %d times", id, told[id])
+		}
+		if ok, err := gone.FinishRun(ctx, id, store.StatusSucceeded, ""); ok || err != nil {
+			t.Errorf("run %d finished again: %v %v", id, ok, err)
+		}
+	}
+	if len(told) != len(ids) {
+		t.Errorf("told about %d runs, want %d: %v", len(told), len(ids), told)
+	}
+	if emails := w.mailer.take(); len(emails) != len(ids) {
+		t.Errorf("%d emails, want %d", len(emails), len(ids))
 	}
 }

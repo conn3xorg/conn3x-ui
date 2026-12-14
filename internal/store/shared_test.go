@@ -87,7 +87,7 @@ func TestRequestCancel(t *testing.T) {
 	if ids, err := s.CancelRequests(ctx); err != nil || len(ids) != 1 || ids[0] != id {
 		t.Fatalf("requests %v %v", ids, err)
 	}
-	if err := s.FinishRun(ctx, id, StatusCancelled, ""); err != nil {
+	if _, err := s.FinishRun(ctx, id, StatusCancelled, ""); err != nil {
 		t.Fatal(err)
 	}
 	if ids, err := s.CancelRequests(ctx); err != nil || len(ids) != 0 {

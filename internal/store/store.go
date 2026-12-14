@@ -301,6 +301,9 @@ var migrations = []string{
 	// 25: the host pattern a browser-started plan is limited to
 	// (conn3xorg/conn3x#1841).
 	`ALTER TABLE runs ADD COLUMN plan_limit TEXT NOT NULL DEFAULT '';`,
+	// 26: the unfinished runs, which the reaper looks through each minute
+	// (conn3xorg/conn3x#1981), without reading every run there has been.
+	`CREATE INDEX runs_unfinished ON runs(status) WHERE status IN ('queued', 'running');`,
 }
 
 // lostInstance is the instance of runs left unfinished before runs had
@@ -721,15 +724,24 @@ func (s *Store) SetRunVersion(ctx context.Context, id int64, version string) err
 	return err
 }
 
-// FinishRun records the final status. errMsg is empty on success.
-func (s *Store) FinishRun(ctx context.Context, id int64, status, errMsg string) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=?", status, errMsg, now(), id)
-	if err == nil && s.db.pg {
+// FinishRun records the final status of a queued or running run, and
+// says whether it did. errMsg is empty on success. A run that has already
+// ended, as EndOrphans ends one, keeps how it ended, so whoever ended it
+// is the only one who tells anybody.
+func (s *Store) FinishRun(ctx context.Context, id int64, status, errMsg string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=? AND status IN ('queued', 'running')", status, errMsg, now(), id)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if s.db.pg {
 		// shortcut: a cancel asked for just after this is left behind,
 		// one small row that cancels nothing; sweep them if that adds up.
 		_, err = s.db.ExecContext(ctx, "DELETE FROM run_cancels WHERE run_id=?", id)
 	}
-	return err
+	return true, err
 }
 
 // SetRunOutcome records how a drift check came out.

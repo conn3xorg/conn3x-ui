@@ -255,6 +255,8 @@ var pgMigrations = []string{
 	// 4: SQLite's 25, the host pattern a browser-started plan is limited
 	// to (conn3xorg/conn3x#1841).
 	`ALTER TABLE runs ADD COLUMN plan_limit TEXT NOT NULL DEFAULT '';`,
+	// 5: SQLite's 26, the unfinished runs the reaper looks through.
+	`CREATE INDEX runs_unfinished ON runs(status) WHERE status IN ('queued', 'running');`,
 }
 
 // openPostgres opens the PostgreSQL database at dsn and brings its schema

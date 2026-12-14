@@ -195,8 +195,9 @@ func (r *Runner) StartPlan(ctx context.Context, p store.Project, userID int64, v
 		return 0, err
 	}
 	r.wg.Go(func() {
-		r.run(id, p, func(ctx context.Context, env []string) error { return r.doPlan(ctx, id, p, env, nil) })
-		r.notifyPlan(id, p)
+		if r.run(id, p, func(ctx context.Context, env []string) error { return r.doPlan(ctx, id, p, env, nil) }) {
+			r.notifyPlan(id, p)
+		}
 	})
 	return id, nil
 }
@@ -211,8 +212,9 @@ func (r *Runner) StartApply(ctx context.Context, plan store.Run, p store.Project
 		return 0, err
 	}
 	r.wg.Go(func() {
-		r.run(id, p, func(ctx context.Context, env []string) error { return r.doApply(ctx, id, p, plan, env) })
-		r.notifyApply(id, p)
+		if r.run(id, p, func(ctx context.Context, env []string) error { return r.doApply(ctx, id, p, plan, env) }) {
+			r.notifyApply(id, p)
+		}
 	})
 	return id, nil
 }
@@ -233,7 +235,9 @@ func (r *Runner) StartDrift(ctx context.Context, p store.Project, userID int64) 
 		return 0, err
 	}
 	r.wg.Go(func() {
-		r.run(id, p, func(ctx context.Context, env []string) error { return r.doDrift(ctx, id, p, env) })
+		if !r.run(id, p, func(ctx context.Context, env []string) error { return r.doDrift(ctx, id, p, env) }) {
+			return
+		}
 		r.notify(id, p)
 		if userID == 0 && (p.ScheduleMode == store.ModeCorrect || p.ScheduleMode == store.ModeConverge) {
 			r.correct(id, p)
@@ -253,7 +257,9 @@ func (r *Runner) StartEvent(ctx context.Context, p store.Project, rule store.Eve
 	}
 	p.ScheduleMode = rule.Mode
 	r.wg.Go(func() {
-		r.run(id, p, func(ctx context.Context, env []string) error { return r.doDrift(ctx, id, p, env) })
+		if !r.run(id, p, func(ctx context.Context, env []string) error { return r.doDrift(ctx, id, p, env) }) {
+			return
+		}
 		r.notify(id, p)
 		if p.ScheduleMode == store.ModeCorrect || p.ScheduleMode == store.ModeConverge {
 			r.correct(id, p)
@@ -367,8 +373,10 @@ func (r *Runner) lock(projectID int64) *sync.Mutex {
 }
 
 // run takes the project's turn, hands the project's credentials to do
-// with its environment, and records how it ended.
-func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env []string) error) {
+// with its environment, and records how it ended. It says whether it did:
+// a run something else ended first, as Reap does, is theirs to tell
+// anybody about.
+func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env []string) error) bool {
 	ctx, cancel := context.WithCancelCause(r.ctx)
 	r.mu.Lock()
 	r.cancels[id] = cancel
@@ -393,7 +401,7 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 			// Ended while it waited, as if this instance had stopped.
 			r.Log.Printf("run %d: ended before it started, so it doesn't run", id)
 			r.done(id)
-			return
+			return false
 		}
 	}
 	status, msg := store.StatusSucceeded, ""
@@ -416,20 +424,30 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 		status, msg = store.StatusFailed, r.scrub(id, err.Error())
 		r.note(id, "Error: "+msg)
 	}
-	lines, _, err := r.Store.Events(bg, id)
-	if err == nil {
-		res := Group(lines)
-		if err = r.Store.SetRunHosts(bg, id, res.HostOutcomes()); err == nil {
-			err = r.Store.SaveStepResults(bg, id, p.ID, res.StepResults())
-		}
+	finished, err := r.Store.FinishRun(bg, id, status, msg)
+	if err == nil && finished {
+		err = r.saveHosts(bg, id, p.ID)
 	}
 	if err != nil {
 		r.Log.Printf("run %d: %v", id, err)
 	}
-	if err := r.Store.FinishRun(bg, id, status, msg); err != nil {
-		r.Log.Printf("run %d: %v", id, err)
-	}
 	r.done(id)
+	return finished
+}
+
+// saveHosts records how run id of project projectID came out on each host
+// its lines name, in the run's hosts and the fleet store. Whoever ended
+// the run calls it, once.
+func (r *Runner) saveHosts(ctx context.Context, id, projectID int64) error {
+	lines, _, err := r.Store.Events(ctx, id)
+	if err != nil {
+		return err
+	}
+	res := Group(lines)
+	if err := r.Store.SetRunHosts(ctx, id, res.HostOutcomes()); err != nil {
+		return err
+	}
+	return r.Store.SaveStepResults(ctx, id, projectID, res.StepResults())
 }
 
 // done tells the run's readers it has finished.

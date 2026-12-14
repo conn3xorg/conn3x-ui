@@ -156,7 +156,7 @@ func (r *Runner) correct(driftID int64, p store.Project) {
 	}
 	var why string
 	changes := 0
-	r.run(planID, p, func(ctx context.Context, env []string) error {
+	ran := r.run(planID, p, func(ctx context.Context, env []string) error {
 		r.note(planID, fmt.Sprintf("Planned by %s after drift check %d", by, driftID))
 		return r.doPlan(ctx, planID, p, env, func(c *conn3xexec.Conn3x) error {
 			pl, err := showPlan(ctx, c.Path, c.Dir, c.Env)
@@ -167,6 +167,9 @@ func (r *Runner) correct(driftID int64, p store.Project) {
 			return nil
 		})
 	})
+	if !ran {
+		return // Reap ended it, and told p's webhook
+	}
 	plan, err := r.Store.Run(bg, planID)
 	if err != nil || plan.Status != store.StatusSucceeded {
 		r.notifyScheduled(p, planID, store.StatusFailed, "", fmt.Sprintf("Conn3x: %s's plan of %s failed (run %d)", by, p.Name, planID))
@@ -193,7 +196,9 @@ func (r *Runner) correct(driftID int64, p store.Project) {
 		r.Log.Printf("schedule: project %d: %v", p.ID, err)
 		return
 	}
-	r.run(applyID, p, func(ctx context.Context, env []string) error { return r.doApply(ctx, applyID, p, plan, env) })
+	if !r.run(applyID, p, func(ctx context.Context, env []string) error { return r.doApply(ctx, applyID, p, plan, env) }) {
+		return
+	}
 	a, err := r.Store.Run(bg, applyID)
 	if err != nil {
 		r.Log.Printf("run %d: %v", applyID, err)

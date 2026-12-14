@@ -837,7 +837,7 @@ func TestMigrateAndKeepPlanLimit(t *testing.T) {
 		t.Errorf("run input %+v, %v", in, err)
 	}
 
-	if err := s.FinishRun(ctx, id, StatusSucceeded, ""); err != nil {
+	if _, err := s.FinishRun(ctx, id, StatusSucceeded, ""); err != nil {
 		t.Fatal(err)
 	}
 	applyID, err := s.CreateApply(ctx, id, 0)

@@ -97,6 +97,11 @@ func (r *Runner) Leave() {
 // instance, at most runLease after the instance stopped. On SQLite, call
 // it once at start, before any run: every unfinished run is then one the
 // last start left behind.
+//
+// Each run it ends gets what a run that failed on its own does: its hosts
+// saved and its project's webhook and email told. Only the instance whose
+// EndOrphans ended a run sees it in the list, and a run's own instance
+// tells nobody once FinishRun finds it already ended, so it's told once.
 func (r *Runner) Reap(ctx context.Context) {
 	msg := ErrInstanceStopped.Error()
 	ended, err := r.Store.EndOrphans(ctx, 0, store.StatusFailed, msg, noteLine("Error: "+msg))
@@ -105,6 +110,36 @@ func (r *Runner) Reap(ctx context.Context) {
 	}
 	if len(ended) > 0 {
 		r.Log.Printf("failed runs %v: %s", ended, msg)
+	}
+	for _, id := range ended {
+		r.wg.Go(func() { r.reaped(id) }) // a slow webhook mustn't hold up the schedule
+	}
+}
+
+// reaped saves the hosts of run id, which Reap ended, and tells its
+// project as the run's own instance would have.
+func (r *Runner) reaped(id int64) {
+	bg := context.Background()
+	rn, err := r.Store.Run(bg, id)
+	if err != nil {
+		r.Log.Printf("run %d: %v", id, err)
+		return
+	}
+	p, err := r.Store.Project(bg, rn.ProjectID)
+	if err != nil {
+		r.Log.Printf("run %d: %v", id, err)
+		return
+	}
+	if err := r.saveHosts(bg, id, p.ID); err != nil {
+		r.Log.Printf("run %d: %v", id, err)
+	}
+	switch rn.Kind {
+	case store.KindPlan:
+		r.notifyPlan(id, p)
+	case store.KindApply:
+		r.notifyApply(id, p)
+	default:
+		r.notify(id, p)
 	}
 }
 
