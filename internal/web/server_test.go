@@ -1437,3 +1437,51 @@ func TestFleetStore(t *testing.T) {
 		t.Errorf("facts went with the results: %+v", hosts)
 	}
 }
+
+// TestLoginSurvivesFavicon is the first sign-in in Chrome: the browser
+// fetches /favicon.ico right after the sign-in page, signed out, and that
+// must not void the token in the form already on screen.
+func TestLoginSurvivesFavicon(t *testing.T) {
+	e := setup(t)
+	csrf := e.csrf("/login")
+	for _, p := range []string{"/favicon.ico", "/robots.txt", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"} {
+		if resp, _ := e.get(p); resp.StatusCode != http.StatusNotFound || resp.Header.Get("Set-Cookie") != "" {
+			t.Errorf("GET %s signed out: %d, Set-Cookie %q; want 404 and no cookie", p, resp.StatusCode, resp.Header.Get("Set-Cookie"))
+		}
+	}
+	// A second tab on /login keeps the token too.
+	if again := e.csrf("/login"); again != csrf {
+		t.Errorf("second GET /login changed the token")
+	}
+	if resp := e.post("/login", url.Values{"csrf": {csrf}, "name": {"admin"}, "password": {"pw"}}); resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/" {
+		t.Fatalf("sign-in with the first page's token: %d %s", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+func TestLoginCSRFRefused(t *testing.T) {
+	for name, form := range map[string]url.Values{
+		"forged":  {"csrf": {strings.Repeat("ab", 32)}},
+		"missing": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			e.csrf("/login")
+			form.Set("name", "admin")
+			form.Set("password", "pw")
+			if resp := e.post("/login", form); resp.StatusCode != http.StatusForbidden {
+				t.Errorf("%s token: %d, want 403", name, resp.StatusCode)
+			}
+		})
+	}
+	// No cookie and no token: two empty strings must not match.
+	e := setup(t)
+	if resp := e.post("/login", url.Values{"name": {"admin"}, "password": {"pw"}}); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("no cookie, no token: %d, want 403", resp.StatusCode)
+	}
+	// A cookie that isn't a token the server made is replaced, not echoed.
+	u, _ := url.Parse(e.base)
+	e.Jar.SetCookies(u, []*http.Cookie{{Name: "csrf", Value: "x"}})
+	if got := e.csrf("/login"); got == "x" || len(got) != 64 {
+		t.Errorf("malformed cookie kept: %q", got)
+	}
+}

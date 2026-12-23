@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -161,6 +162,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.mux.ServeHTTP(w, r)
 		return
 	}
+	// A browser fetches these on its own. Sending them to /login would
+	// answer with a page, not a file.
+	if p := r.URL.Path; p == "/favicon.ico" || p == "/robots.txt" || strings.HasPrefix(p, "/apple-touch-icon") {
+		http.NotFound(w, r)
+		return
+	}
 	if strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/login" || strings.HasPrefix(r.URL.Path, "/login/oidc") || strings.HasPrefix(r.URL.Path, "/login/github") {
 		if r.Method == http.MethodPost && !sameToken(r.PostFormValue("csrf"), cookie(r, "csrf")) {
 			http.Error(w, "the sign-in form expired; go back and try again", http.StatusForbidden)
@@ -204,6 +211,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionKey, sess)))
+}
+
+// wellFormedToken reports whether t looks like a store.Token(32).
+func wellFormedToken(t string) bool {
+	b, err := hex.DecodeString(t)
+	return err == nil && len(b) == 32
 }
 
 func sameToken(a, b string) bool { return a != "" && hmac.Equal([]byte(a), []byte(b)) }
@@ -320,9 +333,14 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 	s.loginForm(w, r, http.StatusOK, "")
 }
 
-// loginForm renders the sign-in page with a new CSRF token.
+// loginForm renders the sign-in page. It keeps the CSRF token the
+// browser already holds, and makes one only if there is none, so another
+// tab or a background request that lands here doesn't void an open form.
 func (s *Server) loginForm(w http.ResponseWriter, r *http.Request, status int, errMsg string) {
-	csrf := store.Token(32)
+	csrf := cookie(r, "csrf")
+	if !wellFormedToken(csrf) {
+		csrf = store.Token(32)
+	}
 	setCookie(w, r, "csrf", csrf, time.Hour)
 	s.loginRender(w, status, csrf, errMsg)
 }
