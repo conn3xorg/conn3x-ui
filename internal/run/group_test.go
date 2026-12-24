@@ -97,6 +97,71 @@ func TestGroupApplyPlannedThenResult(t *testing.T) {
 	}
 }
 
+// A replace starts and finishes twice on one address: the first result
+// takes the planned row, the second gets its own.
+func TestGroupApplyReplace(t *testing.T) {
+	res := Group([][]byte{
+		change("web1", "box", "build", "", "replace"),
+		hook("apply_start", "web1", "build", "", "delete", 0),
+		hook("apply_complete", "web1", "build", "", "delete", 1),
+		hook("apply_start", "web1", "build", "", "create", 0),
+		hook("apply_complete", "web1", "build", "", "create", 2),
+	})
+	a := res.Hosts[0].Steps[0].Actions
+	if len(a) != 2 || a[0].Action != "delete" || a[0].Outcome != "ok" || a[1].Action != "create" || a[1].Outcome != "ok" || a[1].Elapsed != 2 {
+		t.Errorf("%+v", a)
+	}
+}
+
+// Two planned rows for one address: a result takes the first; the other
+// keeps no outcome.
+func TestGroupApplyTwoPlannedOneAddress(t *testing.T) {
+	res := Group([][]byte{
+		change("web1", "box", "build", "", "create"),
+		change("web1", "box", "build", "", "update"),
+		hook("apply_complete", "web1", "build", "", "create", 1),
+	})
+	a := res.Hosts[0].Steps[0].Actions
+	if len(a) != 2 || a[0].Outcome != "ok" || a[1].Outcome != "" || a[1].Action != "update" || a[1].Started {
+		t.Errorf("%+v", a)
+	}
+	// Started twice and killed: each start marks its own row.
+	res = Group([][]byte{
+		change("web1", "box", "build", "", "create"),
+		change("web1", "box", "build", "", "update"),
+		hook("apply_start", "web1", "build", "", "create", 0),
+		hook("apply_start", "web1", "build", "", "update", 0),
+	})
+	if a := res.Hosts[0].Steps[0].Actions; len(a) != 2 || !a[0].Started || !a[1].Started {
+		t.Errorf("started twice %+v", a)
+	}
+}
+
+// A hard kill ends the stream after apply_start: that step is Started with
+// no outcome, a step never started isn't, and a start with no planned
+// change still gives a row.
+func TestGroupApplyKilled(t *testing.T) {
+	res := Group([][]byte{
+		change("web1", "box", "build", "", "create"),
+		change("web1", "box", "deploy", "", "create"),
+		hook("apply_start", "web1", "build", "", "create", 0),
+		hook("apply_start", "web2", "build", "", "create", 0),
+	})
+	if len(res.Hosts) != 2 {
+		t.Fatalf("%+v", res.Hosts)
+	}
+	w1, w2 := res.Hosts[0].Steps, res.Hosts[1].Steps
+	if len(w1) != 2 || len(w1[0].Actions) != 1 || !w1[0].Actions[0].Started || w1[0].Actions[0].Outcome != "" || w1[1].Actions[0].Started {
+		t.Errorf("web1 %+v", w1)
+	}
+	if len(w2) != 1 || len(w2[0].Actions) != 1 || !w2[0].Actions[0].Started {
+		t.Errorf("web2 %+v", w2)
+	}
+	if got := res.StepResults(); len(got) != 0 {
+		t.Errorf("step results %+v", got)
+	}
+}
+
 func TestGroupApply(t *testing.T) {
 	lines := [][]byte{
 		hook("apply_start", "web1", "build", "", "create", 0),
