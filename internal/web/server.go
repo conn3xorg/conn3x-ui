@@ -170,7 +170,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/login" || strings.HasPrefix(r.URL.Path, "/login/oidc") || strings.HasPrefix(r.URL.Path, "/login/github") {
-		if r.Method == http.MethodPost && !sameToken(r.PostFormValue("csrf"), cookie(r, "csrf")) {
+		if r.Method == http.MethodPost && !sameToken(r.PostFormValue("csrf"), s.cookie(r, "csrf")) {
 			http.Error(w, "the sign-in form expired; go back and try again", http.StatusForbidden)
 			return
 		}
@@ -222,15 +222,42 @@ func wellFormedToken(t string) bool {
 
 func sameToken(a, b string) bool { return a != "" && hmac.Equal([]byte(a), []byte(b)) }
 
-func cookie(r *http.Request, name string) string {
-	if c, err := r.Cookie(name); err == nil {
+// overTLS reports whether the browser reaches this UI over TLS: the
+// connection is TLS, or -public-url is https, as behind a TLS proxy. No
+// request header decides it, since a client can send any.
+func (s *Server) overTLS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if s.Runner == nil {
+		return false
+	}
+	u, err := url.Parse(s.Runner.PublicURL)
+	return err == nil && u.Scheme == "https"
+}
+
+// cookieName is name with the __Host- prefix over TLS, so a sibling
+// subdomain or a plain-http hop can't plant the cookie. Plain http keeps
+// the bare name: browsers refuse a __Host- cookie that isn't Secure.
+func (s *Server) cookieName(r *http.Request, name string) string {
+	if s.overTLS(r) {
+		return "__Host-" + name
+	}
+	return name
+}
+
+// cookie reads only the name cookieName gives. Over TLS a bare-named
+// cookie is ignored, never migrated, as anyone could have planted it, so
+// after the upgrade that added the prefix everyone signs in once more.
+func (s *Server) cookie(r *http.Request, name string) string {
+	if c, err := r.Cookie(s.cookieName(r, name)); err == nil {
 		return c.Value
 	}
 	return ""
 }
 
 func (s *Server) session(r *http.Request) (session, error) {
-	tok := cookie(r, "session")
+	tok := s.cookie(r, "session")
 	if tok == "" {
 		return session{}, store.ErrNotFound
 	}
@@ -243,17 +270,21 @@ func sess(r *http.Request) session {
 	return s
 }
 
-// setCookie sets a cookie the browser keeps to itself. Secure is off only
-// on localhost, where browsers accept it over plain http anyway.
-func setCookie(w http.ResponseWriter, r *http.Request, name, value string, ttl time.Duration) {
+// setCookie sets a cookie the browser keeps to itself, named by
+// cookieName. Secure is off only on localhost over plain http, where
+// browsers accept it anyway. Path is / and there's no Domain, as the
+// __Host- prefix needs.
+func (s *Server) setCookie(w http.ResponseWriter, r *http.Request, name, value string, ttl time.Duration) {
 	host, _, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		host = r.Host
 	}
 	ip := net.ParseIP(host)
 	local := host == "localhost" || (ip != nil && ip.IsLoopback())
-	http.SetCookie(w, &http.Cookie{Name: name, Value: value, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, Secure: r.TLS != nil || !local, MaxAge: int(ttl / time.Second)})
+	// Lax, not Strict: the OIDC and GitHub callbacks arrive by a
+	// cross-site redirect and need their state cookie.
+	http.SetCookie(w, &http.Cookie{Name: s.cookieName(r, name), Value: value, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, Secure: s.overTLS(r) || !local, MaxAge: int(ttl / time.Second)})
 }
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, status int, data any, errMsg string) {
@@ -338,11 +369,11 @@ func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
 // browser already holds, and makes one only if there is none, so another
 // tab or a background request that lands here doesn't void an open form.
 func (s *Server) loginForm(w http.ResponseWriter, r *http.Request, status int, errMsg string) {
-	csrf := cookie(r, "csrf")
+	csrf := s.cookie(r, "csrf")
 	if !wellFormedToken(csrf) {
 		csrf = store.Token(32)
 	}
-	setCookie(w, r, "csrf", csrf, time.Hour)
+	s.setCookie(w, r, "csrf", csrf, time.Hour)
 	s.loginRender(w, status, csrf, errMsg)
 }
 
@@ -370,7 +401,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			why = "disabled user"
 		}
 		s.audit(r.Context(), u, store.Project{}, "sign-in failed", why)
-		s.loginRender(w, http.StatusUnauthorized, cookie(r, "csrf"), "That name and password don't match.")
+		s.loginRender(w, http.StatusUnauthorized, s.cookie(r, "csrf"), "That name and password don't match.")
 		return
 	}
 	if err != nil {
@@ -378,14 +409,14 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), u, store.Project{}, "sign-in", "")
-	setCookie(w, r, "session", tok, sessionTTL)
+	s.setCookie(w, r, "session", tok, sessionTTL)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	s.Store.Logout(r.Context(), sess(r).token)
 	s.audit(r.Context(), sess(r).user, store.Project{}, "sign-out", "")
-	setCookie(w, r, "session", "", -1)
+	s.setCookie(w, r, "session", "", -1)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 

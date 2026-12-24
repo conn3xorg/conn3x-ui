@@ -120,7 +120,7 @@ func (s *Server) oidcStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state, nonce, verifier := store.Token(16), store.Token(16), oauth2.GenerateVerifier()
-	setCookie(w, r, "oidc", s.OIDC.seal(state, nonce, verifier), flowTTL)
+	s.setCookie(w, r, "oidc", s.OIDC.seal(state, nonce, verifier), flowTTL)
 	http.Redirect(w, r, s.OIDC.oauth.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier)), http.StatusFound)
 }
 
@@ -136,7 +136,7 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	o, q := s.OIDC, r.URL.Query()
-	setCookie(w, r, "oidc", "", -1)
+	s.setCookie(w, r, "oidc", "", -1)
 	u, err := s.oidcUser(r, o, q.Get("code"), q.Get("state"), q.Get("error"))
 	if err != nil {
 		s.audit(r.Context(), u, store.Project{}, "sign-in failed", "OIDC: "+err.Error())
@@ -149,7 +149,7 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), u, store.Project{}, "sign-in", "OIDC, "+o.Issuer)
-	setCookie(w, r, "session", tok, sessionTTL)
+	s.setCookie(w, r, "session", tok, sessionTTL)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -157,7 +157,7 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 // The error is the reason for the audit log, never a token; the user is
 // set when the reason is about them.
 func (s *Server) oidcUser(r *http.Request, o *OIDC, code, state, providerErr string) (store.User, error) {
-	flow := o.unseal(cookie(r, "oidc"), 3)
+	flow := o.unseal(s.cookie(r, "oidc"), 3)
 	switch {
 	case providerErr != "":
 		if !oauthError.MatchString(providerErr) {
