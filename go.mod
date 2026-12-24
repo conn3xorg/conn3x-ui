@@ -3,7 +3,7 @@ module github.com/conn3xorg/conn3x-ui
 go 1.27.5
 
 require (
-	github.com/conn3xorg/conn3x-exec v0.0.0-20261116004227-803589c0a88a
+	github.com/conn3xorg/conn3x-exec v0.0.0-20261224123356-d602001ade5c
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/landlock-lsm/go-landlock v0.11.2

@@ -125,4 +125,33 @@ func TestTwoInstances(t *testing.T) {
 	if resp := b.post(runPath+"/cancel", url.Values{"csrf": {b.csrf("/")}}); resp.StatusCode != 409 {
 		t.Errorf("cancel of a finished run on B: %d", resp.StatusCode)
 	}
+
+	// Started on A, cancelled on A, stopped now on B.
+	finishing := a.createProject(t, "finishing", repo, "circuits", exe, "CONN3X_FAKE=finishing")
+	runPath, es2 := a.start(t, finishing+"/plan")
+	defer es2.Body.Close()
+	sc = bufio.NewScanner(es2.Body)
+	versions = 0
+	if _, done := readEvents(sc, func(s string) bool { versions += strings.Count(s, "Conn3x v0.21.0"); return versions == 2 }); done {
+		t.Fatal("plan finished on its own")
+	}
+	if resp := a.post(runPath+"/cancel", url.Values{"csrf": {a.csrf("/")}}); resp.StatusCode != 303 {
+		t.Fatalf("cancel on A: %d", resp.StatusCode)
+	}
+	if _, done := readEvents(sc, func(s string) bool { return strings.Contains(s, "first interrupt") }); done {
+		t.Fatal("the first interrupt ended the run")
+	}
+	if _, body := b.get(runPath + "/status"); !strings.Contains(body, `action="`+runPath+`/stop"`) {
+		t.Errorf("B doesn't offer Stop now:\n%s", body)
+	}
+	if resp := b.post(runPath+"/stop", url.Values{"csrf": {b.csrf("/")}}); resp.StatusCode != 303 {
+		t.Fatalf("Stop now on B: %d", resp.StatusCode)
+	}
+	events, done = readEvents(sc, nil)
+	if !done {
+		t.Fatalf("stream ended without done: %v", sc.Err())
+	}
+	if rn, _ := stB.Run(context.Background(), runID(t, runPath)); rn.Status != store.StatusCancelled || !strings.Contains(strings.Join(events, "\n"), "Stop now: Conn3x kills") {
+		t.Errorf("run stopped now on B %+v:\n%s", rn, strings.Join(events, "\n"))
+	}
 }

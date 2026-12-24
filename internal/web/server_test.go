@@ -56,7 +56,7 @@ func waitForInterrupt(ch chan os.Signal) {
 // reaches it through the project's environment, picks what it does:
 // "plan" configures an http backend and plans and applies, "local" leaves
 // state local, "stale" refuses the apply the way a stale plan is refused,
-// "hang" makes the plan wait for an interrupt, "creds" prints the
+// "hang" makes the plan wait for an interrupt, "finishing" for two, "creds" prints the
 // credentials it was given and fails with one in its error. An apply writes its stream
 // to -json-into and a report to -report, as a real one does. A plan
 // -refresh-only finds nothing, except in "drift", where web1 drifted and,
@@ -122,6 +122,11 @@ func TestMain(m *testing.M) {
 			return
 		}
 		if mode == "hang" {
+			waitForInterrupt(interrupt)
+		}
+		if mode == "finishing" { // Conn3x v0.64.0: the first interrupt lets the running steps finish
+			<-interrupt
+			fmt.Println(`{"type":"conn3x_fake","@message":"first interrupt: running steps are finishing"}`)
 			waitForInterrupt(interrupt)
 		}
 		if mode == "creds" {
@@ -798,6 +803,62 @@ func TestCancel(t *testing.T) {
 	}
 	if got := auditLines(t, e.st); !slices.Contains(got, "admin web cancel run 1") {
 		t.Errorf("audit log lacks the cancel:\n%s", strings.Join(got, "\n"))
+	}
+}
+
+// Cancel leaves the running steps to finish and offers Stop now, which
+// sends the second interrupt.
+func TestStopNow(t *testing.T) {
+	e := setup(t)
+	exe, _ := os.Executable()
+	repo, _ := gitServer(t, map[string]string{"main.tf": "# circuits\n"})
+	e.login(t)
+	project := e.createProject(t, "web", repo, ".", exe, "CONN3X_FAKE=finishing")
+	runPath, es := e.start(t, project+"/plan")
+	defer es.Body.Close()
+	sc := bufio.NewScanner(es.Body)
+	versions := 0
+	if _, done := readEvents(sc, func(s string) bool { versions += strings.Count(s, "Conn3x v0.21.0"); return versions == 2 }); done {
+		t.Fatal("plan finished on its own")
+	}
+	if _, body := e.get(runPath); strings.Contains(body, `action="`+runPath+`/stop"`) {
+		t.Errorf("Stop now before Cancel:\n%s", body)
+	}
+	if resp := e.post(runPath+"/cancel", url.Values{"csrf": {e.csrf("/")}}); resp.StatusCode != 303 {
+		t.Fatalf("cancel: %d", resp.StatusCode)
+	}
+	if _, done := readEvents(sc, func(s string) bool { return strings.Contains(s, "first interrupt") }); done {
+		t.Fatal("the first interrupt ended the run")
+	}
+	_, body := e.get(runPath + "/status")
+	if !strings.Contains(body, "<strong>Cancelled: running steps are finishing.</strong>") || !strings.Contains(body, `action="`+runPath+`/stop"`) || strings.Contains(body, `action="`+runPath+`/cancel"`) {
+		t.Errorf("status while finishing:\n%s", body)
+	}
+	if resp := e.post(runPath+"/stop", url.Values{}); resp.StatusCode != 403 {
+		t.Errorf("Stop now without CSRF: %d", resp.StatusCode)
+	}
+	if resp := e.post(runPath+"/stop", url.Values{"csrf": {e.csrf("/")}}); resp.StatusCode != 303 {
+		t.Errorf("stop now: %d", resp.StatusCode)
+	}
+	events, done := readEvents(sc, nil)
+	if !done {
+		t.Fatalf("stream ended without done: %v", sc.Err())
+	}
+	joined := strings.Join(events, "\n")
+	if rn, _ := e.st.Run(context.Background(), 1); rn.Status != store.StatusCancelled {
+		t.Errorf("run %+v\n%s", rn, joined)
+	}
+	if !strings.Contains(joined, "Interrupted") || !strings.Contains(joined, "Stop now: Conn3x kills") {
+		t.Errorf("events:\n%s", joined)
+	}
+	if _, body := e.get(runPath); strings.Contains(body, "/stop\"") || strings.Contains(body, "<strong>Cancelled") {
+		t.Errorf("finished page:\n%s", body)
+	}
+	if resp := e.post(runPath+"/stop", url.Values{"csrf": {e.csrf("/")}}); resp.StatusCode != 409 {
+		t.Errorf("Stop now of a finished run: %d", resp.StatusCode)
+	}
+	if got := auditLines(t, e.st); !slices.Contains(got, "admin web cancel run 1") || !slices.Contains(got, "admin web stop now run 1") {
+		t.Errorf("audit log:\n%s", strings.Join(got, "\n"))
 	}
 }
 

@@ -80,12 +80,27 @@ func TestRequestCancel(t *testing.T) {
 	}
 	id, _ := s.CreateRun(ctx, pid, KindPlan, 0)
 	for range 2 { // asking twice is still yes
-		if ok, err := s.RequestCancel(ctx, id); !ok || err != nil {
+		if ok, err := s.RequestCancel(ctx, id, false); !ok || err != nil {
 			t.Fatalf("queued run: %v %v", ok, err)
 		}
 	}
-	if ids, err := s.CancelRequests(ctx); err != nil || len(ids) != 1 || ids[0] != id {
-		t.Fatalf("requests %v %v", ids, err)
+	if reqs, err := s.CancelRequests(ctx); err != nil || len(reqs) != 1 || reqs[id] {
+		t.Fatalf("requests %v %v", reqs, err)
+	}
+	if c, now, err := s.CancelRequested(ctx, id); !c || now || err != nil {
+		t.Fatalf("requested: %v %v %v", c, now, err)
+	}
+	// Stop now sticks: a Cancel after it doesn't take it back.
+	for _, now := range []bool{true, false} {
+		if ok, err := s.RequestCancel(ctx, id, now); !ok || err != nil {
+			t.Fatalf("stop now %v: %v %v", now, ok, err)
+		}
+	}
+	if reqs, err := s.CancelRequests(ctx); err != nil || len(reqs) != 1 || !reqs[id] {
+		t.Fatalf("requests after Stop now %v %v", reqs, err)
+	}
+	if c, now, err := s.CancelRequested(ctx, id); !c || !now || err != nil {
+		t.Fatalf("requested after Stop now: %v %v %v", c, now, err)
 	}
 	if _, err := s.FinishRun(ctx, id, StatusCancelled, ""); err != nil {
 		t.Fatal(err)
@@ -93,10 +108,13 @@ func TestRequestCancel(t *testing.T) {
 	if ids, err := s.CancelRequests(ctx); err != nil || len(ids) != 0 {
 		t.Errorf("a finished run's request stays: %v %v", ids, err)
 	}
-	if ok, err := s.RequestCancel(ctx, id); ok || err != nil {
+	if c, _, err := s.CancelRequested(ctx, id); c || err != nil {
+		t.Errorf("a finished run is still requested: %v %v", c, err)
+	}
+	if ok, err := s.RequestCancel(ctx, id, false); ok || err != nil {
 		t.Errorf("finished run: %v %v", ok, err)
 	}
-	if ok, err := s.RequestCancel(ctx, id+100); ok || err != nil {
+	if ok, err := s.RequestCancel(ctx, id+100, true); ok || err != nil {
 		t.Errorf("no such run: %v %v", ok, err)
 	}
 }
@@ -364,7 +382,7 @@ func TestEndOrphans(t *testing.T) {
 			t.Fatal(ok, err)
 		}
 	}
-	s.RequestCancel(ctx, cancelled)
+	s.RequestCancel(ctx, cancelled, false)
 	ended := end(0)
 	if len(ended) != 3 || !isEnded(crashed) || !isEnded(stolen) || !isEnded(cancelled) {
 		t.Errorf("ended %v", ended)

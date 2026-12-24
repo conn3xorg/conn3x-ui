@@ -257,6 +257,10 @@ var pgMigrations = []string{
 	`ALTER TABLE runs ADD COLUMN plan_limit TEXT NOT NULL DEFAULT '';`,
 	// 5: SQLite's 26, the unfinished runs the reaper looks through.
 	`CREATE INDEX runs_unfinished ON runs(status) WHERE status IN ('queued', 'running');`,
+	// 6: a cancel that's also Stop now, which kills the running steps
+	// rather than let them finish (conn3xorg/conn3x-ui#123). No SQLite
+	// match: run_cancels is PostgreSQL's alone.
+	`ALTER TABLE run_cancels ADD COLUMN stop_now INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // openPostgres opens the PostgreSQL database at dsn and brings its schema

@@ -56,10 +56,11 @@ func (s *Store) Release(ctx context.Context, name, holder string) error {
 
 // RequestCancel asks whichever instance has run id to cancel it, and says
 // whether the run was queued or running, so there was something to cancel.
-// The instance hears of it through CancelRequests.
-func (s *Store) RequestCancel(ctx context.Context, id int64) (bool, error) {
-	res, err := s.db.ExecContext(ctx, "INSERT INTO run_cancels SELECT id FROM runs WHERE id = ? AND status IN (?, ?) "+
-		"ON CONFLICT (run_id) DO UPDATE SET run_id = excluded.run_id", id, StatusQueued, StatusRunning)
+// now asks it to stop now as well; a later request without now doesn't
+// take that back. The instance hears of it through CancelRequests.
+func (s *Store) RequestCancel(ctx context.Context, id int64, now bool) (bool, error) {
+	res, err := s.db.ExecContext(ctx, "INSERT INTO run_cancels SELECT id, ? FROM runs WHERE id = ? AND status IN (?, ?) "+
+		"ON CONFLICT (run_id) DO UPDATE SET stop_now = GREATEST(run_cancels.stop_now, excluded.stop_now)", now, id, StatusQueued, StatusRunning)
 	if err != nil {
 		return false, err
 	}
@@ -68,22 +69,33 @@ func (s *Store) RequestCancel(ctx context.Context, id int64) (bool, error) {
 }
 
 // CancelRequests returns the runs somebody has asked to cancel and that
-// haven't finished.
-func (s *Store) CancelRequests(ctx context.Context) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT run_id FROM run_cancels")
+// haven't finished, each with whether they asked to stop it now.
+func (s *Store) CancelRequests(ctx context.Context) (map[int64]bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT run_id, stop_now FROM run_cancels")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []int64
+	reqs := map[int64]bool{}
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var now bool
+		if err := rows.Scan(&id, &now); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		reqs[id] = now
 	}
-	return ids, rows.Err()
+	return reqs, rows.Err()
+}
+
+// CancelRequested says whether somebody asked to cancel run id, and to
+// stop it now, and it hasn't finished.
+func (s *Store) CancelRequested(ctx context.Context, id int64) (cancel, now bool, err error) {
+	err = s.db.QueryRowContext(ctx, "SELECT stop_now FROM run_cancels WHERE run_id = ?", id).Scan(&now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	return err == nil, now, err
 }
 
 // orphan is a queued or running run whose instance stopped. On

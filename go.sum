@@ -1,5 +1,5 @@
-github.com/conn3xorg/conn3x-exec v0.0.0-20261116004227-803589c0a88a h1:pM2jkhNK6tH0D+X4N14y2uoVz2phs/ekigOJzqE0SKU=
-github.com/conn3xorg/conn3x-exec v0.0.0-20261116004227-803589c0a88a/go.mod h1:RxeSrFZSwFlYkSGzUIwKuadi+H/KpVc7j4PwbQOkysM=
+github.com/conn3xorg/conn3x-exec v0.0.0-20261224123356-d602001ade5c h1:o/RJHy0/wOD6sqzUymlP09xiJmOreGRigBdBRmGlWNY=
+github.com/conn3xorg/conn3x-exec v0.0.0-20261224123356-d602001ade5c/go.mod h1:RxeSrFZSwFlYkSGzUIwKuadi+H/KpVc7j4PwbQOkysM=
 github.com/coreos/go-oidc/v3 v3.21.0 h1:wZo4Q9Pum8dYEj0eMUPrqR+kvuGkeUplbLpNCkBqoWM=
 github.com/coreos/go-oidc/v3 v3.21.0/go.mod h1:DYCf24+ncYi+XkIH97GY1+dqoRlbaSI26KVTCI9SrY4=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

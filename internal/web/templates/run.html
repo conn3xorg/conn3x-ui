@@ -29,11 +29,22 @@
   </p>
   {{with .Data.Run.Limit}}<p>Limited to <code>{{.}}</code></p>{{end}}
   {{if .Data.Run.PlanRunID.Valid}}<p>Applies <a href="/runs/{{.Data.Run.PlanRunID.Int64}}">plan {{.Data.Run.PlanRunID.Int64}}</a>{{if .Data.Run.ApprovedAt.Valid}}, approved by {{if .Data.Run.ApprovedByName.Valid}}{{.Data.Run.ApprovedByName.String}}{{else if .Data.Run.EventRule}}event rule {{.Data.Run.EventRule}}{{else if .Data.Run.BySchedule}}the schedule{{else}}a removed user{{end}} at {{.Data.Run.ApprovedAt.String}}{{end}}.</p>{{end}}
-  {{if .Data.CanCancel}}
+  {{if .Data.StopNow}}
+  <p><strong>Stopping now.</strong> Conn3x is killing the running steps and saving the state.</p>
+  {{else if .Data.Cancelled}}
+  <p><strong>Cancelled: running steps are finishing.</strong> No new step starts. Conn3x gives the running ones up to 10 minutes, then kills any left and saves the state.</p>
+  {{end}}
+  {{if and .Data.CanCancel (not .Data.Cancelled)}}
   <form method="post" action="/runs/{{.Data.Run.ID}}/cancel" style="display:inline">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <button class="danger">Cancel</button>
-    <small>Sends Conn3x an interrupt. It stops after the current step and releases its state lock.</small>
+    <small>Sends Conn3x an interrupt. No new step starts, the running ones finish, and it saves the state and releases its lock.</small>
+  </form>
+  {{else if and .Data.CanCancel (not .Data.StopNow)}}
+  <form method="post" action="/runs/{{.Data.Run.ID}}/stop" style="display:inline" onsubmit="return confirm('Kill the running steps of run {{.Data.Run.ID}} now?')">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button class="danger">Stop now</button>
+    <small>Sends a second interrupt. Conn3x kills the running steps at once, part way through, and saves the state.</small>
   </form>
   {{end}}
   {{if .Data.CanApply}}

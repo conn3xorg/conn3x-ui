@@ -652,7 +652,7 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 		stop() // it never served, as when the port is taken: stop the schedule and the runs too
 	}
 	<-scheduled   // so no drift check starts after Wait
-	runner.Wait() // conn3x got the interrupt too; let it release its locks
+	runner.Wait() // conn3x got both interrupts: it kills its running steps, saves the state and releases its lock
 	runner.Leave()
 	return err
 }

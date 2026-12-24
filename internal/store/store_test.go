@@ -1041,7 +1041,7 @@ func TestPostgresRuntimeRole(t *testing.T) {
 	if err := rt.Release(ctx, "schedule", "a"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.RequestCancel(ctx, runID); err != nil {
+	if _, err := rt.RequestCancel(ctx, runID, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := rt.SaveRunFile(ctx, runID, "plan.bin", []byte("plan")); err != nil {
