@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -226,54 +227,141 @@ func TestAutoincrementMigration(t *testing.T) {
 	}
 }
 
-// A store whose migration finds a dangling foreign key doesn't open, and
-// is left as it was.
-func TestMigrationForeignKeyCheck(t *testing.T) {
-	path := openAt(t, 26, "INSERT INTO runs (id, project_id, kind, status, created_at) VALUES (1, 42, 'plan', 'queued', 't'); INSERT INTO run_events VALUES (1, 1, x'00');")
+// A store whose migration finds a dangling reference it can't keep
+// doesn't open, is left as it was, and the commands the error gives,
+// run as a shell would, delete the row and its children. The path has a
+// quote in it, so the command must quote it right.
+func TestMigrationDanglingRequired(t *testing.T) {
+	path := quotedPath(t, openAt(t, 26, "INSERT INTO runs (id, project_id, kind, status, created_at) VALUES (1, 42, 'plan', 'queued', 't'); INSERT INTO run_events VALUES (1, 1, x'00');"))
 	_, err := Open(path)
 	if err == nil {
 		t.Fatal("opened")
 	}
-	for _, want := range []string{"migration 27: a runs row (rowid = 1) points at a projects row", "still at version 26", "back up " + path, "sqlite3 '" + path + "' 'PRAGMA foreign_keys = ON; DELETE FROM runs WHERE rowid = 1;'"} {
+	for _, want := range []string{"migration 27: a runs row (rowid = 1) has a project_id that points at a projects row", "still at version 26", "back up " + path, "sqlite3 3.38 or later"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("no %q in: %v", want, err)
 		}
 	}
-	raw, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
+	if v, tableSQL := version(t, path, "runs"); v != 26 || strings.Contains(tableSQL, "AUTOINCREMENT") {
+		t.Errorf("version %d, runs %s", v, tableSQL)
 	}
-	defer func() { raw.Close() }()
-	var version int
-	raw.QueryRow("PRAGMA user_version").Scan(&version)
-	var tableSQL string
-	raw.QueryRow("SELECT sql FROM sqlite_master WHERE name = 'runs'").Scan(&tableSQL)
-	if version != 26 || strings.Contains(tableSQL, "AUTOINCREMENT") {
-		t.Errorf("version %d, runs %s", version, tableSQL)
+	if fix := follow(t, path, err); fix != "PRAGMA foreign_keys = ON; DELETE FROM runs WHERE rowid = 1;" {
+		t.Errorf("fix %q", fix)
 	}
-	// What the error says to run clears the way, run_events and all.
-	// run_counts, which has no rowid, still names project 42 after that;
-	// the error then deletes by the foreign key.
-	if _, err := raw.Exec("PRAGMA foreign_keys = ON; DELETE FROM runs WHERE rowid = 1;"); err != nil {
-		t.Fatal(err)
-	}
-	raw.Close()
+	// run_counts, which has no rowid, still names project 42; the error
+	// then deletes by the foreign key.
 	_, err = Open(path)
-	fix := "PRAGMA foreign_keys = ON; DELETE FROM run_counts WHERE project_id NOT IN (SELECT id FROM projects);"
-	if err == nil || !strings.Contains(err.Error(), fix) {
-		t.Fatalf("second try: %v", err)
-	}
-	if raw, err = sql.Open("sqlite", path); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.Exec(fix); err != nil {
-		t.Fatal(err)
+	if fix := follow(t, path, err); fix != "PRAGMA foreign_keys = ON; DELETE FROM run_counts WHERE project_id NOT IN (SELECT id FROM projects);" {
+		t.Errorf("second fix %q", fix)
 	}
 	s, err := Open(path)
 	if err != nil {
 		t.Fatalf("after the fixes: %v", err)
 	}
-	s.Close()
+	defer s.Close()
+	var n int
+	s.db.QueryRow("SELECT (SELECT COUNT(*) FROM runs) + (SELECT COUNT(*) FROM run_events)").Scan(&n)
+	if n != 0 {
+		t.Errorf("%d rows left", n)
+	}
+}
+
+// A dangling reference that may be NULL is cleared, not deleted with its
+// row: a run whose user is gone keeps its log and results.
+func TestMigrationDanglingNullable(t *testing.T) {
+	path := openAt(t, 26, `INSERT INTO projects (id, name, git_url, git_ref, path, conn3x_path, env, created_at, updated_at) VALUES (1, 'p', '', '', '', '', '', '', '');
+		INSERT INTO runs (id, project_id, kind, status, created_by, created_at) VALUES (1, 1, 'plan', 'succeeded', 99, 't');
+		INSERT INTO run_events VALUES (1, 1, x'00');
+		INSERT INTO step_results (run_id, project_id, host, step, item, kind, action, outcome, elapsed, at) VALUES (1, 1, 'h', 's', 'i', 'k', 'a', 'ok', 0, 't');`)
+	_, err := Open(path)
+	if fix := follow(t, path, err); fix != "UPDATE runs SET created_by = NULL WHERE rowid = 1;" {
+		t.Fatalf("fix %q", fix)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("after the fix: %v", err)
+	}
+	defer s.Close()
+	var by sql.NullInt64
+	var events, results int
+	if err := s.db.QueryRow("SELECT created_by, (SELECT COUNT(*) FROM run_events), (SELECT COUNT(*) FROM step_results) FROM runs WHERE id = 1").Scan(&by, &events, &results); err != nil || by.Valid || events != 1 || results != 1 {
+		t.Errorf("run: by %v, %d events, %d results: %v", by, events, results, err)
+	}
+}
+
+// A migration statement that fails rolls back, and the store stays at 26.
+func TestMigrationStatementFails(t *testing.T) {
+	path := openAt(t, 26, "CREATE TABLE new_users (x);")
+	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "migration 27") || !strings.Contains(err.Error(), "new_users") {
+		t.Fatalf("opened: %v", err)
+	}
+	if v, tableSQL := version(t, path, "users"); v != 26 || strings.Contains(tableSQL, "AUTOINCREMENT") {
+		t.Errorf("version %d, users %s", v, tableSQL)
+	}
+}
+
+// quotedPath moves the store at path into a directory with a quote in its
+// name.
+func quotedPath(t *testing.T, path string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "it's here")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	to := filepath.Join(dir, "ui.db")
+	if err := os.Rename(path, to); err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
+
+// version is the store's schema version and table's SQL.
+func version(t *testing.T, path, table string) (int, string) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var v int
+	var tableSQL string
+	if err := raw.QueryRow("SELECT (SELECT user_version FROM pragma_user_version), sql FROM sqlite_master WHERE name = ?", table).Scan(&v, &tableSQL); err != nil {
+		t.Fatal(err)
+	}
+	return v, tableSQL
+}
+
+var fixRE = regexp.MustCompile(`: (sqlite3 .*) and start the UI again`)
+
+// follow runs the sqlite3 command err gives through sh, with sqlite3 a
+// function that prints its arguments, checks the file is path, runs the
+// SQL on it, and returns the SQL.
+func follow(t *testing.T, path string, err error) string {
+	t.Helper()
+	if err == nil {
+		t.Fatal("opened")
+	}
+	m := fixRE.FindStringSubmatch(err.Error())
+	if m == nil {
+		t.Fatalf("no command in: %v", err)
+	}
+	out, cerr := exec.Command("sh", "-c", `sqlite3() { printf '%s\n%s' "$1" "$2"; }; `+m[1]).Output()
+	if cerr != nil {
+		t.Fatalf("%s: %v", m[1], cerr)
+	}
+	file, fix, _ := strings.Cut(string(out), "\n")
+	if file != path {
+		t.Fatalf("the command names %q, not %q", file, path)
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(fix); err != nil {
+		t.Fatalf("%s: %v", fix, err)
+	}
+	return fix
 }
 
 var checkRE = regexp.MustCompile(`CHECK \([^)]*\)\)?`)
@@ -368,6 +456,8 @@ func TestAutoincrementSeedsFromAudit(t *testing.T) {
 		{"project edit", "drift check 12", 1},
 		{"plan", "run 9223372036854775807", 1},
 		{"event run", "drift check 9007199254740993, mode report", 1},
+		{"drift check", "run 9007199254740992", 1},
+		{"drift check", "run 9007199254740991", 9007199254740992},
 	} {
 		path := openAt(t, 26, fmt.Sprintf(`INSERT INTO projects (id, name, git_url, git_ref, path, conn3x_path, env, created_at, updated_at) VALUES (1, 'p', '', '', '', '', '', '', '');
 			INSERT INTO audit (at, user_name, project_name, action, detail) VALUES ('t', '', '', '%s', '%s');`, c.action, c.detail))
@@ -417,10 +507,10 @@ func TestCopyKeepsFreedIDs(t *testing.T) {
 	}
 }
 
-// An audit user or project ID past 2^53 isn't one the store gave out, so
+// An audit user or project ID of 2^53 or more isn't one the store gave out, so
 // it doesn't use up the sequence.
 func TestAutoincrementSeedSkipsHuge(t *testing.T) {
-	s, err := Open(openAt(t, 26, "INSERT INTO audit (at, user_id, user_name, project_id, project_name, action, detail) VALUES ('t', 9223372036854775807, '', 9007199254740993, '', 'a', ''), ('t', 5, '', 6, '', 'a', '');"))
+	s, err := Open(openAt(t, 26, "INSERT INTO audit (at, user_id, user_name, project_id, project_name, action, detail) VALUES ('t', 9223372036854775807, '', 9007199254740993, '', 'a', ''), ('t', 9007199254740992, '', 9007199254740992, '', 'a', ''), ('t', 5, '', 6, '', 'a', '');"))
 	if err != nil {
 		t.Fatal(err)
 	}

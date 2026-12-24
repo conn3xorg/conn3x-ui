@@ -315,7 +315,7 @@ var migrations = []string{
 	// have seen, so freed user, project and audited run IDs stay retired.
 	// Event rule, API token and unaudited run IDs freed before this left
 	// no trace and can be handed out once more; from here on none are.
-	// An audit value past 2^53 isn't a real ID and would only use up the
+	// An audit value of 2^53 or more isn't a real ID and would only use up the
 	// sequence, so it's skipped.
 	`CREATE TABLE new_users (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -450,13 +450,13 @@ var migrations = []string{
 
 	DELETE FROM sqlite_sequence;
 	INSERT INTO sqlite_sequence (name, seq) VALUES
-		('users', max(COALESCE((SELECT MAX(id) FROM users), 0), COALESCE((SELECT MAX(user_id) FROM audit WHERE user_id <= 9007199254740992), 0))),
-		('projects', max(COALESCE((SELECT MAX(id) FROM projects), 0), COALESCE((SELECT MAX(project_id) FROM audit WHERE project_id <= 9007199254740992), 0))),
+		('users', max(COALESCE((SELECT MAX(id) FROM users), 0), COALESCE((SELECT MAX(user_id) FROM audit WHERE user_id < 9007199254740992), 0))),
+		('projects', max(COALESCE((SELECT MAX(id) FROM projects), 0), COALESCE((SELECT MAX(project_id) FROM audit WHERE project_id < 9007199254740992), 0))),
 		('event_rules', COALESCE((SELECT MAX(id) FROM event_rules), 0)),
 		('runs', max(COALESCE((SELECT MAX(id) FROM runs), 0), COALESCE((SELECT MAX(n) FROM (
 			SELECT CAST(substr(detail, 5) AS INTEGER) AS n FROM audit WHERE action IN ('plan', 'apply', 'drift check', 'cancel', 'stop now') AND detail LIKE 'run %'
 			UNION ALL SELECT CAST(substr(detail, 13) AS INTEGER) FROM audit WHERE action = 'event run' AND detail LIKE 'drift check %'
-		) WHERE n <= 9007199254740992), 0))),
+		) WHERE n < 9007199254740992), 0))),
 		('api_tokens', COALESCE((SELECT MAX(id) FROM api_tokens), 0));`,
 }
 
@@ -579,19 +579,27 @@ func danglingRow(tx *sql.Tx, i int, path string) error {
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil || table == "" {
 		return err
 	}
-	file := "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+	var from, to string
+	var notNull bool
+	if err := tx.QueryRow(`SELECT k."from", k."to", c."notnull" FROM pragma_foreign_key_list(?) k JOIN pragma_table_info(?) c ON c.name = k."from" WHERE k.id = ?`, table, table, fk).Scan(&from, &to, &notNull); err != nil {
+		return err
+	}
 	where := fmt.Sprintf("rowid = %v", rowid)
 	if rowid == nil {
-		var from, to string
-		if err := tx.QueryRow("SELECT \"from\", \"to\" FROM pragma_foreign_key_list(?) WHERE id = ?", table, fk).Scan(&from, &to); err != nil {
-			return err
-		}
 		where = fmt.Sprintf("%s NOT IN (SELECT %s FROM %s)", from, to, parent)
 	}
-	return fmt.Errorf("migration %d: a %s row (%s) points at a %s row that isn't there, so nothing changed and the store is still at version %d. "+
-		"Stop the UI, back up %s first, then run: sqlite3 %s 'PRAGMA foreign_keys = ON; DELETE FROM %s WHERE %s;' and start the UI again. "+
+	// A reference that may be NULL is cleared, keeping the row: a run whose
+	// user is gone is still a run. Only a row that can't stand without its
+	// parent is deleted, foreign keys on so its own children go too.
+	fix := fmt.Sprintf("UPDATE %s SET %s = NULL WHERE %s;", table, from, where)
+	if notNull {
+		fix = fmt.Sprintf("PRAGMA foreign_keys = ON; DELETE FROM %s WHERE %s;", table, where)
+	}
+	file := "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+	return fmt.Errorf("migration %d: a %s row (%s) has a %s that points at a %s row that isn't there, so nothing changed and the store is still at version %d. "+
+		"Stop the UI, back up %s first, then run, with sqlite3 3.38 or later (the run_counts triggers use unixepoch()): sqlite3 %s '%s' and start the UI again. "+
 		"sqlite3 %s 'PRAGMA foreign_key_check;' lists any others",
-		i+1, table, where, parent, i, path, file, table, where, file)
+		i+1, table, where, from, parent, i, path, file, fix, file)
 }
 
 // Close closes the database.
