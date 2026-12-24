@@ -33,12 +33,12 @@ To install it on a server, with `conn3x`, `git` and a systemd unit, apply [circu
 Or run the container image, which has both, plus an ssh client for `git@` URLs:
 
 ```sh
-docker run -d --name conn3x-ui -v ui-data:/data -p 127.0.0.1:8080:8080 \
+docker run -d --name conn3x-ui --stop-timeout 60 -v ui-data:/data -p 127.0.0.1:8080:8080 \
   ghcr.io/conn3xorg/conn3x-ui:vX.Y.Z serve -listen 0.0.0.0:8080 -data /data
 docker logs conn3x-ui   # the admin password
 ```
 
-`-listen 0.0.0.0:8080` is inside the container; `-p 127.0.0.1:8080:8080` keeps it on your machine. Publish it wider only with TLS in front, as [below](#run-it). The image runs as UID 65532, so a named volume just works; a host directory for `/data` must be writable by that UID. Add the key with `-e CONN3X_UI_KEY` or a mounted `-key-file`.
+`-listen 0.0.0.0:8080` is inside the container; `-p 127.0.0.1:8080:8080` keeps it on your machine. Publish it wider only with TLS in front, as [below](#run-it). The image runs as UID 65532, so a named volume just works; a host directory for `/data` must be writable by that UID. Add the key with `-e CONN3X_UI_KEY` or a mounted `-key-file`. `--stop-timeout 60` is there because `docker stop` waits only 10 seconds before it kills the UI, and stopping cleanly can take about 30, as [below](#what-an-apply-does); in Compose, it's `stop_grace_period: 60s`. On Kubernetes, set `terminationGracePeriodSeconds: 60`: the default of 30 seconds is just under what the UI needs.
 
 The image carries the `conn3x` that was current when it was built. Want a project on a different one? Mount that binary into the container and give the project its path.
 
@@ -270,7 +270,7 @@ What was approved is what runs. If the state changed since the plan, Conn3x refu
 
 **Cancel** on a running plan or apply sends Conn3x an interrupt, as Ctrl-C would. No new step starts, and the steps already running get up to 10 minutes to finish, the grace Conn3x v0.64.0 gives them. Any still running after that are killed, then Conn3x saves the state and releases its lock. Meanwhile the run page says the running steps are finishing, and offers **Stop now**, which sends the second interrupt: Conn3x kills the running steps at once, part way through, and still saves the state. Stop now takes the same role as Cancel. If Conn3x hasn't exited 11 minutes after Cancel, or 30 seconds after Stop now, the UI kills it. The run ends as `cancelled`.
 
-Stopping the UI with an interrupt, Ctrl-C or `SIGINT`, stops its runs as Stop now does, rather than wait up to 10 minutes for each one's steps: Conn3x kills them and saves the state, and the UI exits within about 30 seconds. The runs end as `failed`, as before.
+Stopping the UI with Ctrl-C, `SIGINT` or `SIGTERM`, which is what `docker stop`, Kubernetes and systemd send, stops its runs as Stop now does, rather than wait up to 10 minutes for each one's steps: Conn3x kills them and saves the state, and the UI exits within about 30 seconds. The runs end as `failed`, as before.
 
 The report is kept beside the plan, under `DATA/runs/ID/`, and the apply's page has a link to download it.
 
