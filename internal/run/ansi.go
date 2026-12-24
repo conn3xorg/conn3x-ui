@@ -6,6 +6,8 @@ package run
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 )
 
@@ -87,40 +89,111 @@ func skipEscape(s string) string {
 	return s // a lone ESC
 }
 
-// stripLine is a run's line without terminal escapes in its text. A JSON
-// line, where an ESC is written \u001b, has each string stripped and is
-// encoded again; any other line is stripped as it is.
+// stripLine is a run's line without terminal escapes in its text, so a
+// mask sees a secret a colour code split. A JSON line, where an ESC is
+// written \u001b, has each string stripped and is encoded again; any
+// other line is stripped as it is. A line can need both, as JSON with a
+// raw ESC does, so it's stripped until it stops changing: a text pass
+// leaves no raw ESC and a JSON pass no escape, so three passes settle it.
 func stripLine(line []byte) []byte {
+	for range 4 {
+		next := stripLineOnce(line)
+		if bytes.Equal(next, line) {
+			break
+		}
+		line = next
+	}
+	return line
+}
+
+func stripLineOnce(line []byte) []byte {
 	if bytes.IndexByte(line, 0x1b) < 0 && !bytes.Contains(line, []byte(`\u001b`)) && !bytes.Contains(line, []byte(`\u001B`)) {
 		return line
 	}
-	d := json.NewDecoder(bytes.NewReader(line))
-	d.UseNumber() // numbers keep their digits
-	var v any
-	if err := d.Decode(&v); err != nil || d.More() {
-		return []byte(StripANSI(string(line)))
+	out, collided, err := stripJSON(line, true)
+	if err == nil && collided {
+		// Stripped keys would merge two of them, so keep the keys as
+		// they are; the values, which a mask reads, are still stripped.
+		out, _, err = stripJSON(line, false)
 	}
-	out, err := json.Marshal(stripJSON(v))
 	if err != nil {
 		return []byte(StripANSI(string(line)))
 	}
 	return out
 }
 
-func stripJSON(v any) any {
-	switch t := v.(type) {
-	case string:
-		return StripANSI(t)
-	case []any:
-		for i := range t {
-			t[i] = stripJSON(t[i])
-		}
-	case map[string]any:
-		m := make(map[string]any, len(t))
-		for k, x := range t {
-			m[StripANSI(k)] = stripJSON(x)
-		}
-		return m
+// stripJSON encodes the one JSON value in line again, token by token, so
+// the keys keep their order and duplicates and the numbers their digits,
+// with its strings stripped, and its keys too when keys is set. collided
+// says two keys of an object would be the same, ignoring case, only once
+// stripped. It fails on anything but exactly one value and white space.
+func stripJSON(line []byte, keys bool) (out []byte, collided bool, err error) {
+	type frame struct {
+		obj, wantKey bool
+		n            int
+		seen         map[string]string // folded stripped key: folded original
 	}
-	return v
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.UseNumber()
+	var b bytes.Buffer
+	var stack []*frame
+	started := false
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if c, ok := tok.(json.Delim); ok && (c == '}' || c == ']') {
+			b.WriteByte(byte(c))
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		if len(stack) == 0 {
+			if started {
+				return nil, false, errors.New("more than one JSON value")
+			}
+			started = true
+		} else if top := stack[len(stack)-1]; top.obj && top.wantKey {
+			k, _ := tok.(string)
+			if top.n > 0 {
+				b.WriteByte(',')
+			}
+			sk := k
+			if keys {
+				sk = StripANSI(k)
+			}
+			fk, fo := strings.ToLower(sk), strings.ToLower(k)
+			if prev, ok := top.seen[fk]; ok && prev != fo {
+				collided = true
+			}
+			top.seen[fk] = fo
+			enc, _ := json.Marshal(sk)
+			b.Write(enc)
+			b.WriteByte(':')
+			top.wantKey = false
+			continue
+		} else {
+			if !top.obj && top.n > 0 {
+				b.WriteByte(',')
+			}
+			top.wantKey, top.n = top.obj, top.n+1
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			b.WriteByte(byte(t))
+			stack = append(stack, &frame{obj: t == '{', wantKey: t == '{', seen: map[string]string{}})
+		case json.Number:
+			b.WriteString(string(t))
+		case string:
+			enc, _ := json.Marshal(StripANSI(t))
+			b.Write(enc)
+		default: // bool or null
+			enc, _ := json.Marshal(t)
+			b.Write(enc)
+		}
+	}
+	return b.Bytes(), collided, nil
 }

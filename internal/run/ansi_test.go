@@ -4,7 +4,9 @@
 package run
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"math/rand"
@@ -96,14 +98,91 @@ func TestStripANSIAnyInput(t *testing.T) {
 func TestStripLine(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{`{"@message":"plain","n":1}`, `{"@message":"plain","n":1}`},
-		{`{"@message":"sec\u001b[1mret","n":12345678901234567890,"d":{"x":["\u001B[0mok"]}}`, `{"@message":"secret","d":{"x":["ok"]},"n":12345678901234567890}`},
+		// Strings and keys stripped; order, numbers and nesting kept.
+		{`{"@message":"sec\u001b[1mret","n":12345678901234567890,"e":1e400,"d":{"x":["\u001B[0mok",true,null]}}`, `{"@message":"secret","n":12345678901234567890,"e":1e400,"d":{"x":["ok",true,null]}}`},
 		{`{"m":"\u001B[1mx"}`, `{"m":"x"}`},
+		{`{"k\u001b[1m":"v"}`, `{"k":"v"}`},
+		// Duplicates, case variants included, stay in their order.
+		{`{"@message":"lower\u001b[m","@MESSAGE":"upper","@message":"again"}`, `{"@message":"lower","@MESSAGE":"upper","@message":"again"}`},
+		// Keys that stripping would merge keep their escapes; values don't.
+		{`{"k\u001b[m":"a\u001b[mb","K":"c"}`, `{"k\u001b[m":"ab","K":"c"}`},
+		{`{"a\u001b[m":1,"A\u001b[m":2}`, `{"a":1,"A":2}`},
+		// Not exactly one JSON value: text, and \u001b in text is no ESC.
+		{`{"@message":"x\u001b[m"} }`, `{"@message":"x\u001b[m"} }`},
+		{`{"@message":"x\u001b[m"} x`, `{"@message":"x\u001b[m"} x`},
+		{`{"@message":"a\u001b[m"} {"@message":"b"}`, `{"@message":"a\u001b[m"} {"@message":"b"}`},
 		{"\x1b[1mpanic\x1b[0m", "panic"},
+		// JSON after a text pass: both kinds of escape go.
+		{"{\"@message\":\"s\\u001b[1mx\"}\x1b", `{"@message":"sx"}`},
+		{"{\"@message\":\"s\\u001b[1mx \x1b[0my\"}", `{"@message":"sx y"}`},
 	} {
 		if got := string(stripLine([]byte(tc.in))); got != tc.want {
 			t.Errorf("stripLine(%s) = %s, want %s", tc.in, got, tc.want)
 		}
 	}
+}
+
+// A token split by an escape in a JSON line is masked, even when the line
+// also holds a raw ESC and so isn't JSON until a text pass.
+func TestStripLineThenMask(t *testing.T) {
+	h := hider([]store.Secret{{Name: "T", Value: []byte("s3cr3t-token-value")}})
+	for _, in := range []string{
+		"{\"@message\":\"token is s3cr3t-\\u001b[1mtoken-value here\",\"type\":\"apply_progress\"}\x1b",
+		"{\"@message\":\"token is s3cr3t-\\u001b[1mtoken-value here\",\"type\":\"apply_progress\"}",
+	} {
+		stored := h.Replace(string(stripLine([]byte(in))))
+		var ev struct {
+			Message string `json:"@message"`
+		}
+		if err := json.Unmarshal([]byte(stored), &ev); err != nil || ev.Message != "token is <hidden> here" {
+			t.Errorf("%q stored as %s (%v)", in, stored, err)
+		}
+	}
+}
+
+// Whatever the line: no ESC byte is left, a line with no escape is kept,
+// a second pass changes nothing, valid JSON stays valid, and no string
+// value in it holds an ESC.
+func FuzzStripLine(f *testing.F) {
+	for _, s := range []string{`{"@message":"\u001b[1mx"}`, `{"a":[1,"\u001B]8;;u\u0007t"],"n":1e400}`, "raw \x1b[m", `"\u001b"`, `{"k\u001b":"v"} x`, `[`, `{"a":"\\u001b"}`, ``, "{\"m\":\"\\u001b[1m\"}\x1b", `{"k\u001b[m":1,"k":2}`} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, in string) {
+		out := stripLine([]byte(in))
+		if bytes.IndexByte(out, 0x1b) >= 0 {
+			t.Fatalf("ESC byte: %q -> %q", in, out)
+		}
+		if !strings.Contains(in, "\x1b") && !strings.Contains(in, `\u001b`) && !strings.Contains(in, `\u001B`) && string(out) != in {
+			t.Fatalf("a line with no escape changed: %q -> %q", in, out)
+		}
+		if again := stripLine(out); !bytes.Equal(again, out) {
+			t.Fatalf("not settled: %q -> %q -> %q", in, out, again)
+		}
+		if json.Valid([]byte(in)) && !json.Valid(out) {
+			t.Fatalf("valid JSON became invalid: %q -> %q", in, out)
+		}
+		var v any
+		if json.Unmarshal(out, &v) == nil {
+			var walk func(any)
+			walk = func(x any) {
+				switch x := x.(type) {
+				case string:
+					if strings.IndexByte(x, 0x1b) >= 0 {
+						t.Fatalf("a value holds ESC: %q -> %q", in, out)
+					}
+				case []any:
+					for _, y := range x {
+						walk(y)
+					}
+				case map[string]any:
+					for _, y := range x {
+						walk(y)
+					}
+				}
+			}
+			walk(v)
+		}
+	})
 }
 
 // Long lines built to make a backtracking matcher blow up take one pass.
