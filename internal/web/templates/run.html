@@ -55,7 +55,7 @@
   </form>
   {{end}}
   {{if .Data.HasReport}}<p><a href="/runs/{{.Data.Run.ID}}/report">Download the report</a> <small>conn3x apply -report: each host's steps and what happened to them.</small></p>{{end}}
-  {{if .Data.Run.Error}}<p class="error">{{.Data.Run.Error}}</p>{{end}}
+  {{if .Data.Run.Error}}<p class="error">{{plain .Data.Run.Error}}</p>{{end}}
   {{with .Data.Result}}
     {{with .Summary}}<p><strong>{{if eq .Operation "apply"}}Apply:{{else}}Plan:{{end}}</strong> {{.Add}} {{if eq .Operation "apply"}}added{{else}}to add{{end}}, {{.Change}} {{if eq .Operation "apply"}}changed{{else}}to change{{end}}, {{.Remove}} {{if eq .Operation "apply"}}destroyed{{else}}to destroy{{end}}{{if .Import}}, {{.Import}} {{if eq .Operation "apply"}}imported{{else}}to import{{end}}{{end}}.</p>{{end}}
     {{range .Diagnostics}}<p class="error">{{.Severity}}: {{.Summary}}{{if .Detail}}

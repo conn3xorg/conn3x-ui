@@ -143,7 +143,14 @@ func TestMain(m *testing.M) {
 			line, _ := json.Marshal(map[string]string{"type": "conn3x_fake", "@message": fmt.Sprintf("file %s %s %s %s", path, fileMode, dirMode, key)})
 			fmt.Println(string(line))
 			fmt.Fprintln(os.Stderr, "token "+os.Getenv("API_TOKEN"))
-			fmt.Printf(`{"@level":"error","@message":"Error: bad token","type":"diagnostic","diagnostic":{"severity":"error","summary":"bad token %s","detail":""}}`+"\n", os.Getenv("API_TOKEN"))
+			// The token split by a colour code, which a mask must still find.
+			tok := os.Getenv("API_TOKEN")
+			split := tok[:4] + "\x1b[1m" + tok[4:]
+			fmt.Fprintln(os.Stderr, "split "+split)
+			line, _ = json.Marshal(map[string]string{"type": "conn3x_fake", "@message": "split " + split})
+			fmt.Println(string(line))
+			line, _ = json.Marshal(map[string]any{"@level": "error", "@message": "Error: bad token", "type": "diagnostic", "diagnostic": map[string]string{"severity": "error", "summary": "bad token " + split, "detail": ""}})
+			fmt.Println(string(line))
 			os.Exit(1)
 		}
 		if v, ok := os.LookupEnv("TF_VAR_app_version"); ok {
@@ -517,12 +524,12 @@ func TestPlanLimit(t *testing.T) {
 	for _, pattern := range []string{"web*", "web1 -destroy", " web3 "} {
 		runPath, events := startLimitedPlan(pattern)
 		want := strings.TrimSpace(pattern)
-		wantCmd := fmt.Sprintf("conn3x plan -input=false -out=plan.bin -limit=%q", want)
+		wantCmd := fmt.Sprintf("conn3x plan -input=false -no-color -out=plan.bin -limit=%q", want)
 		if joined := strings.Join(events, "\n"); !strings.Contains(joined, wantCmd) {
 			t.Errorf("plan did not log quoted -limit argument %q:\n%s", wantCmd, joined)
 		} else if strings.Contains(joined, " -limit="+want) {
 			t.Errorf("plan logged unquoted -limit=%s:\n%s", want, joined)
-		} else if !strings.Contains(joined, `arguments ["-json","-input=false","-out=plan.bin","-limit=`+want+`"]`) {
+		} else if !strings.Contains(joined, `arguments ["-json","-input=false","-no-color","-out=plan.bin","-limit=`+want+`"]`) {
 			t.Errorf("limit %q was not passed as one argument:\n%s", want, joined)
 		}
 		runID, _ := strconv.ParseInt(strings.TrimPrefix(runPath, "/runs/"), 10, 64)
@@ -665,7 +672,7 @@ func TestApplyFromBrowser(t *testing.T) {
 	sha2 := commit(t, repo, map[string]string{"circuits/marker.txt": "two\n"})
 	applyPath, events := e.apply(t, planPath)
 	joined := strings.Join(events, "\n")
-	for _, want := range []string{"git fetch --depth 1 origin " + sha1, "at commit " + sha1, "marker one", "conn3x apply -input=false -report=report.json plan.bin (plan 1)", "web2 build", "Apply complete"} {
+	for _, want := range []string{"git fetch --depth 1 origin " + sha1, "at commit " + sha1, "marker one", "conn3x apply -input=false -no-color -report=report.json plan.bin (plan 1)", "web2 build", "Apply complete"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("apply events lack %q:\n%s", want, joined)
 		}
@@ -962,7 +969,8 @@ func TestCredentials(t *testing.T) {
 	// The run gets them, and its log, its stored lines and its error don't.
 	runPath, events := e.plan(t, project)
 	joined := strings.Join(events, "\n")
-	if strings.Contains(joined, "AAAAsecretline") || strings.Contains(joined, token) || !strings.Contains(joined, "token <hidden>") {
+	if strings.Contains(joined, "AAAAsecretline") || strings.Contains(joined, token) || !strings.Contains(joined, "token <hidden>") ||
+		!strings.Contains(joined, "stderr: split <hidden>") || !strings.Contains(joined, "\nsplit <hidden>") {
 		t.Errorf("events:\n%s", joined)
 	}
 	m := regexp.MustCompile(`file (\S+) (\S+) (\S+) <hidden>`).FindStringSubmatch(joined)
@@ -975,8 +983,11 @@ func TestCredentials(t *testing.T) {
 	rn, _ := e.st.Run(context.Background(), runID(t, runPath))
 	lines, _, _ := e.st.Events(context.Background(), rn.ID)
 	stored := string(slices.Concat(lines...))
-	if strings.Contains(stored, "AAAAsecret") || strings.Contains(stored, token) || strings.Contains(rn.Error, token) || !strings.Contains(rn.Error, "bad token <hidden>") {
+	if strings.Contains(stored, "AAAAsecret") || strings.Contains(stored, token) || strings.Contains(stored, token[4:]) || strings.Contains(rn.Error, token) || !strings.Contains(rn.Error, "bad token <hidden>") {
 		t.Errorf("stored lines or error hold a secret: %q", rn.Error)
+	}
+	if _, page := e.get(runPath); strings.Contains(page, token) || strings.Contains(page, token[4:]) || !strings.Contains(page, "split &lt;hidden&gt;") {
+		t.Errorf("run page shows a secret:\n%s", page)
 	}
 
 	e.post(project+"/credentials/API_TOKEN/delete", url.Values{"csrf": {e.csrf(project)}})
@@ -1093,6 +1104,66 @@ func TestLineText(t *testing.T) {
 	}
 	if got := lineText([]byte("panic: boom")); got != "panic: boom" {
 		t.Errorf("%q", got)
+	}
+	d, _ = json.Marshal(map[string]any{"@message": "\x1b[1mError:\x1b[0m x", "diagnostic": map[string]string{"detail": "see \x1b]8;;https://example.com\x1b\\docs\x1b]8;;\x1b\\"}})
+	if got := lineText(d); got != "Error: x\nsee docs" {
+		t.Errorf("%q", got)
+	}
+	if got := lineText([]byte("\x1b[31mpanic: boom\x1b[0m")); got != "panic: boom" {
+		t.Errorf("%q", got)
+	}
+}
+
+// A run stored before -no-color, with escapes in its lines, reads cleanly
+// on the run page and in its stream, and no escape reaches either.
+func TestOldRunOutputShownClean(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	ctx := context.Background()
+	path := e.createProject(t, "old", "https://example.invalid/repo", "", "", "")
+	projectID, err := strconv.ParseInt(strings.TrimPrefix(path, "/projects/"), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := e.st.CreateRun(ctx, projectID, store.KindPlan, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.StartRun(ctx, runID); err != nil {
+		t.Fatal(err)
+	}
+	link, _ := json.Marshal(map[string]any{"type": "conn3x_ui", "@message": "stderr: \x1b]8;;javascript:alert(1)\x1b\\<b>x</b>\x1b]8;;\x1b\\ \x1b[1"})
+	for _, l := range [][]byte{
+		[]byte(`{"type":"conn3x_ui","@message":"stderr: \u001b[31m│\u001b[0m \u001b[0m\u001b[1m\u001b[31mError: x"}`),
+		link,
+		[]byte("\x1b[1mpanic: boom\x1b[0m"),
+	} {
+		if _, err := e.st.AppendEvent(ctx, runID, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.st.FinishRun(ctx, runID, store.StatusFailed, "\x1b[31mconn3x exited 1: boom\x1b[0m"); err != nil {
+		t.Fatal(err)
+	}
+	runPath := "/runs/" + strconv.FormatInt(runID, 10)
+	_, page := e.get(runPath)
+	_, stream := e.get(runPath + "/events")
+	for name, body := range map[string]string{"page": page, "stream": stream} {
+		if strings.IndexByte(body, 0x1b) >= 0 || strings.Contains(body, "javascript:") {
+			t.Errorf("%s holds an escape or its link:\n%q", name, body)
+		}
+		for _, want := range []string{"stderr: │ Error: x", "panic: boom"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s lacks %q:\n%s", name, want, body)
+			}
+		}
+	}
+	if !strings.Contains(page, `<p class="error">conn3x exited 1: boom</p>`) {
+		t.Errorf("page doesn't show the error plainly:\n%s", page)
+	}
+	// The stream is text the page appends as text; the page escapes it.
+	if strings.Contains(page, "<b>") || !strings.Contains(page, "stderr: &lt;b&gt;x&lt;/b&gt;") {
+		t.Errorf("page doesn't escape the link text:\n%s", page)
 	}
 }
 

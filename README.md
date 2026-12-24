@@ -251,7 +251,7 @@ Git gets the credentials too, so a project can bring its own deploy key: a file 
 ## What a plan does
 
 1. Writes the project's credentials into a private directory under `-data`, then `git clone --depth 1 --branch REF URL` into another.
-2. `conn3x init -input=false`, then `conn3x plan -input=false -out=plan.bin`, both with `-json`. Fill in **Limit hosts** (optional) with a Conn3x host pattern such as `web3`, `web*` or `web,!web3` to pass `-limit=<pattern>` and restrict the plan to matching hosts; the limit is validated server-side (up to 1,024 characters, cannot start with `-` or contain control/non-printable characters) and carried over when the plan is applied.
+2. `conn3x init -input=false`, then `conn3x plan -input=false -out=plan.bin`, both with `-json` and `-no-color`. Fill in **Limit hosts** (optional) with a Conn3x host pattern such as `web3`, `web*` or `web,!web3` to pass `-limit=<pattern>` and restrict the plan to matching hosts; the limit is validated server-side (up to 1,024 characters, cannot start with `-` or contain control/non-printable characters) and carried over when the plan is applied.
 3. Every line of the stream goes to the database and to your browser as it arrives.
 4. When it's done, the page groups the planned actions by host, then by `circuit.step`.
 5. `plan.bin` is kept under `DATA/runs/ID/`, ready for Apply.
@@ -263,7 +263,7 @@ One run at a time per project; a second one waits its turn.
 A finished plan with changes gets an Apply button, as long as it's the project's newest plan, it hasn't been applied, and your [role](#users-and-roles) lets you apply it. Pressing it records who approved and when, then:
 
 1. Clones the ref and moves to the commit the plan was made from, even if the branch has moved on since.
-2. `conn3x init -input=false`, then `conn3x apply -input=false -report=report.json plan.bin` with the saved plan file. The stream goes through `-json-into`, since `-report` doesn't go with `-json`.
+2. `conn3x init -input=false`, then `conn3x apply -input=false -report=report.json plan.bin` with the saved plan file, and `-no-color` on both. The stream goes through `-json-into`, since `-report` doesn't go with `-json`.
 3. Streams the output as the plan did, and shows each host's steps with ok or failed and the seconds each took.
 
 What was approved is what runs. If the state changed since the plan, Conn3x refuses the stale plan and the run fails with its error. A plan applies once; a newer plan in the project retires the older ones.
@@ -285,7 +285,7 @@ Somebody fixed a host by hand at 2am, and the state doesn't know. A drift check 
 - an interval, such as `1h`, `6h` or `24h`, or
 - five cron fields in UTC, minute hour day month weekday, such as `0 3 * * 1-5` for 03:00 on weekdays. Each field takes `*`, numbers, ranges like `1-5`, lists like `1,15`, and steps like `*/15`.
 
-When a check is due, the UI queues it like any other run, so one run at a time per project still holds. A check clones the ref, runs `conn3x init -input=false`, then `conn3x plan -refresh-only -detailed-exitcode -input=false` with `-json`. Nothing is planned or applied. Exit 2 means a host no longer matches the state, and the run ends `drift`; exit 0 ends it `clean`. One exit 2 used to need a second look. Before Conn3x v0.49.0, the refresh after an apply that ran a handler set that handler's `runs` back to `false`, and the plan reported it. A handler has nothing on a host to move, so when that's all the plan found, the run ends `clean`, and the handler never shows as drifted on the run page or in the fleet view. That's the same call `conn3x drift` makes from v0.48.1. From v0.49.0 the plan doesn't report it in the first place, so the check matters only to a project on an older Conn3x. Both show in **Runs**, where the outcome filter takes `drift` and `clean`, and the host filter finds the hosts that drifted.
+When a check is due, the UI queues it like any other run, so one run at a time per project still holds. A check clones the ref, runs `conn3x init -input=false`, then `conn3x plan -refresh-only -detailed-exitcode -input=false`, both with `-json` and `-no-color`. Nothing is planned or applied. Exit 2 means a host no longer matches the state, and the run ends `drift`; exit 0 ends it `clean`. One exit 2 used to need a second look. Before Conn3x v0.49.0, the refresh after an apply that ran a handler set that handler's `runs` back to `false`, and the plan reported it. A handler has nothing on a host to move, so when that's all the plan found, the run ends `clean`, and the handler never shows as drifted on the run page or in the fleet view. That's the same call `conn3x drift` makes from v0.48.1. From v0.49.0 the plan doesn't report it in the first place, so the check matters only to a project on an older Conn3x. Both show in **Runs**, where the outcome filter takes `drift` and `clean`, and the host filter finds the hosts that drifted.
 
 Set a **splay** to start each check up to that many minutes after it's due, a different delay each time, so fifty projects on `0 * * * *` don't all clone and plan at once.
 

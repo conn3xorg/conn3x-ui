@@ -91,7 +91,7 @@ type page struct {
 func New(st *store.Store, rn *run.Runner) *Server {
 	s := &Server{Store: st, Runner: rn, Log: log.Default(), pages: map[string]*template.Template{}, mux: http.NewServeMux()}
 	for _, name := range []string{"login", "projects", "project", "run", "runs", "users", "account", "audit", "forbidden", "hosts", "host"} {
-		s.pages[name] = template.Must(template.New("").Funcs(template.FuncMap{"lineText": lineText, "credEnv": run.CredentialEnv, "atLeast": store.RoleAtLeast, "planVars": strings.Fields, "roles": func() []string { return store.Roles }}).
+		s.pages[name] = template.Must(template.New("").Funcs(template.FuncMap{"lineText": lineText, "plain": run.StripANSI, "credEnv": run.CredentialEnv, "atLeast": store.RoleAtLeast, "planVars": strings.Fields, "roles": func() []string { return store.Roles }}).
 			ParseFS(files, "templates/layout.html", "templates/project_form.html", "templates/"+name+".html"))
 	}
 	s.mux.Handle("GET /static/", http.FileServerFS(files))
@@ -1186,8 +1186,13 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, runID, after
 }
 
 // lineText is a stream line as a person reads it: the message, with a
-// diagnostic's detail, or the raw line when it isn't JSON.
+// diagnostic's detail, or the raw line when it isn't JSON. Terminal
+// escapes go, for runs stored before conn3x got -no-color.
 func lineText(line []byte) string {
+	return run.StripANSI(rawLineText(line))
+}
+
+func rawLineText(line []byte) string {
 	var ev struct {
 		Message    string `json:"@message"`
 		Diagnostic *struct {

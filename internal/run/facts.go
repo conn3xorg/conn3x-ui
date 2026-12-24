@@ -22,7 +22,7 @@ var factSources = map[string]bool{"conn3x_host": true, "conn3x_packages": true, 
 
 // showJSON is conn3x show -json of the saved plan in work.
 func showJSON(ctx context.Context, conn3x, work string, env []string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, conn3x, "show", "-json", "plan.bin")
+	cmd := exec.CommandContext(ctx, conn3x, "show", "-json", "-no-color", "plan.bin")
 	cmd.Dir, cmd.Env = work, append(cmd.Environ(), env...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
