@@ -1546,3 +1546,26 @@ func TestLoginCSRFRefused(t *testing.T) {
 		t.Errorf("malformed cookie kept: %q", got)
 	}
 }
+
+// An old link to a deleted project is a 404, not the next project made
+// (conn3xorg/conn3x-ui#118).
+func TestDeletedProjectLink(t *testing.T) {
+	e := setup(t)
+	exe, _ := os.Executable()
+	e.login(t)
+	e.createProject(t, "keep", "https://example.com/r.git", ".", exe, "")
+	gone := e.createProject(t, "gone", "https://example.com/r.git", ".", exe, "")
+	if resp := e.post(gone+"/delete", url.Values{"csrf": {e.csrf(gone)}}); resp.StatusCode != 303 {
+		t.Fatalf("delete: %d", resp.StatusCode)
+	}
+	next := e.createProject(t, "next", "https://example.com/r.git", ".", exe, "")
+	if next == gone {
+		t.Fatalf("the new project took the deleted one's link, %s", gone)
+	}
+	if resp, body := e.get(gone); resp.StatusCode != http.StatusNotFound || strings.Contains(body, "next") {
+		t.Errorf("old link: %d", resp.StatusCode)
+	}
+	if resp, _ := e.get(next); resp.StatusCode != http.StatusOK {
+		t.Errorf("new project: %d", resp.StatusCode)
+	}
+}
