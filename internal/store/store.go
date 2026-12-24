@@ -579,27 +579,34 @@ func danglingRow(tx *sql.Tx, i int, path string) error {
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil || table == "" {
 		return err
 	}
-	var from, to string
+	var from, to, onDelete string
 	var notNull bool
-	if err := tx.QueryRow(`SELECT k."from", k."to", c."notnull" FROM pragma_foreign_key_list(?) k JOIN pragma_table_info(?) c ON c.name = k."from" WHERE k.id = ?`, table, table, fk).Scan(&from, &to, &notNull); err != nil {
+	if err := tx.QueryRow(`SELECT k."from", k."to", k.on_delete, c."notnull" FROM pragma_foreign_key_list(?) k JOIN pragma_table_info(?) c ON c.name = k."from" WHERE k.id = ?`, table, table, fk).Scan(&from, &to, &onDelete, &notNull); err != nil {
 		return err
 	}
 	where := fmt.Sprintf("rowid = %v", rowid)
 	if rowid == nil {
 		where = fmt.Sprintf("%s NOT IN (SELECT %s FROM %s)", from, to, parent)
 	}
-	// A reference that may be NULL is cleared, keeping the row: a run whose
-	// user is gone is still a run. Only a row that can't stand without its
-	// parent is deleted, foreign keys on so its own children go too.
-	fix := fmt.Sprintf("UPDATE %s SET %s = NULL WHERE %s;", table, from, where)
-	if notNull {
-		fix = fmt.Sprintf("PRAGMA foreign_keys = ON; DELETE FROM %s WHERE %s;", table, where)
-	}
+	fix := danglingFix(table, from, where, onDelete, notNull)
 	file := "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
 	return fmt.Errorf("migration %d: a %s row (%s) has a %s that points at a %s row that isn't there, so nothing changed and the store is still at version %d. "+
 		"Stop the UI, back up %s first, then run, with sqlite3 3.38 or later (the run_counts triggers use unixepoch()): sqlite3 %s '%s' and start the UI again. "+
 		"sqlite3 %s 'PRAGMA foreign_key_check;' lists any others",
 		i+1, table, where, from, parent, i, path, file, fix, file)
+}
+
+// danglingFix is the SQL that removes a dangling reference from table's
+// column from, in the rows where matches. Only a reference deleting its
+// parent would have set to NULL is cleared, keeping the row: a run whose
+// user is gone is still a run. Anything else fails closed and deletes the
+// row, foreign keys on so its children go too, since NULL may mean more
+// than "none": an API token's NULL project is every project.
+func danglingFix(table, from, where, onDelete string, notNull bool) string {
+	if onDelete == "SET NULL" && !notNull {
+		return fmt.Sprintf("UPDATE %s SET %s = NULL WHERE %s;", table, from, where)
+	}
+	return fmt.Sprintf("PRAGMA foreign_keys = ON; DELETE FROM %s WHERE %s;", table, where)
 }
 
 // Close closes the database.

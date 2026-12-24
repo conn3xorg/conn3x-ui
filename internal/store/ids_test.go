@@ -289,6 +289,79 @@ func TestMigrationDanglingNullable(t *testing.T) {
 	}
 }
 
+// A run token whose project is gone is deleted, not cleared: a NULL
+// project_id would make it a token for every project.
+func TestMigrationDanglingScopedToken(t *testing.T) {
+	path := openAt(t, 26, `INSERT INTO users (id, name, password_hash, created_at) VALUES (1, 'u', '', 't');
+		INSERT INTO api_tokens (id, user_id, name, hash, created_at, expires_at, scope, project_id) VALUES (1, 1, 'ci', 'h', 't', 't', 'run', 99);`)
+	_, err := Open(path)
+	if fix := follow(t, path, err); fix != "PRAGMA foreign_keys = ON; DELETE FROM api_tokens WHERE rowid = 1;" {
+		t.Fatalf("fix %q", fix)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("after the fix: %v", err)
+	}
+	defer s.Close()
+	var n int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM api_tokens").Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d tokens left: %v", n, err)
+	}
+}
+
+// Every foreign key in the schema gets the advice it should: cleared only
+// where deleting the parent sets it to NULL, deleted everywhere else. A
+// new foreign key fails this until it's added here.
+func TestDanglingFixEveryForeignKey(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "ui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cleared := map[string]bool{"runs.created_by": true, "runs.plan_run_id": true, "runs.approved_by": true, "runs.event_rule_id": true, "host_facts.run_id": true}
+	deleted := map[string]bool{"api_tokens.project_id": true, "api_tokens.user_id": true, "credentials.project_id": true, "event_deliveries.rule_id": true,
+		"event_rules.project_id": true, "host_facts.project_id": true, "roles.project_id": true, "roles.user_id": true, "run_counts.project_id": true,
+		"run_events.run_id": true, "run_hosts.run_id": true, "runs.project_id": true, "sessions.user_id": true, "step_results.project_id": true, "step_results.run_id": true}
+	rows, err := s.db.Query(`SELECT m.name, k."from", k.on_delete, c."notnull" FROM sqlite_master m, pragma_foreign_key_list(m.name) k JOIN pragma_table_info(m.name) c ON c.name = k."from" WHERE m.type = 'table'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var table, from, onDelete string
+		var notNull bool
+		if err := rows.Scan(&table, &from, &onDelete, &notNull); err != nil {
+			t.Fatal(err)
+		}
+		key := table + "." + from
+		fix := danglingFix(table, from, "rowid = 1", onDelete, notNull)
+		switch {
+		case cleared[key] && fix != fmt.Sprintf("UPDATE %s SET %s = NULL WHERE rowid = 1;", table, from),
+			deleted[key] && fix != fmt.Sprintf("PRAGMA foreign_keys = ON; DELETE FROM %s WHERE rowid = 1;", table):
+			t.Errorf("%s (on delete %s): %s", key, onDelete, fix)
+		case !cleared[key] && !deleted[key]:
+			t.Errorf("%s (on delete %s) is new: say here what its advice should be", key, onDelete)
+		}
+		seen++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if seen != len(cleared)+len(deleted) {
+		t.Errorf("%d foreign keys, want %d", seen, len(cleared)+len(deleted))
+	}
+	// And the kinds the schema doesn't have yet fail closed.
+	for _, c := range []struct {
+		onDelete string
+		notNull  bool
+	}{{"SET NULL", true}, {"RESTRICT", false}, {"NO ACTION", false}, {"SET DEFAULT", false}, {"CASCADE", false}, {"", false}, {"set null", false}} {
+		if fix := danglingFix("t", "c", "rowid = 1", c.onDelete, c.notNull); fix != "PRAGMA foreign_keys = ON; DELETE FROM t WHERE rowid = 1;" {
+			t.Errorf("on delete %q, not null %v: %s", c.onDelete, c.notNull, fix)
+		}
+	}
+}
+
 // A migration statement that fails rolls back, and the store stays at 26.
 func TestMigrationStatementFails(t *testing.T) {
 	path := openAt(t, 26, "CREATE TABLE new_users (x);")
