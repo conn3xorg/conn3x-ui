@@ -229,15 +229,21 @@ func TestAutoincrementMigration(t *testing.T) {
 // A store whose migration finds a dangling foreign key doesn't open, and
 // is left as it was.
 func TestMigrationForeignKeyCheck(t *testing.T) {
-	path := openAt(t, 26, "INSERT INTO runs (id, project_id, kind, status, created_at) VALUES (1, 42, 'plan', 'queued', 't');")
-	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "migration 27") {
-		t.Fatalf("opened: %v", err)
+	path := openAt(t, 26, "INSERT INTO runs (id, project_id, kind, status, created_at) VALUES (1, 42, 'plan', 'queued', 't'); INSERT INTO run_events VALUES (1, 1, x'00');")
+	_, err := Open(path)
+	if err == nil {
+		t.Fatal("opened")
+	}
+	for _, want := range []string{"migration 27: a runs row (rowid = 1) points at a projects row", "still at version 26", "back up " + path, "sqlite3 '" + path + "' 'PRAGMA foreign_keys = ON; DELETE FROM runs WHERE rowid = 1;'"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("no %q in: %v", want, err)
+		}
 	}
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer raw.Close()
+	defer func() { raw.Close() }()
 	var version int
 	raw.QueryRow("PRAGMA user_version").Scan(&version)
 	var tableSQL string
@@ -245,6 +251,29 @@ func TestMigrationForeignKeyCheck(t *testing.T) {
 	if version != 26 || strings.Contains(tableSQL, "AUTOINCREMENT") {
 		t.Errorf("version %d, runs %s", version, tableSQL)
 	}
+	// What the error says to run clears the way, run_events and all.
+	// run_counts, which has no rowid, still names project 42 after that;
+	// the error then deletes by the foreign key.
+	if _, err := raw.Exec("PRAGMA foreign_keys = ON; DELETE FROM runs WHERE rowid = 1;"); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	_, err = Open(path)
+	fix := "PRAGMA foreign_keys = ON; DELETE FROM run_counts WHERE project_id NOT IN (SELECT id FROM projects);"
+	if err == nil || !strings.Contains(err.Error(), fix) {
+		t.Fatalf("second try: %v", err)
+	}
+	if raw, err = sql.Open("sqlite", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(fix); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("after the fixes: %v", err)
+	}
+	s.Close()
 }
 
 var checkRE = regexp.MustCompile(`CHECK \([^)]*\)\)?`)
@@ -302,7 +331,8 @@ func snapshot(t *testing.T, db *sql.DB) map[string]string {
 		var tableSQL string
 		db.QueryRow("SELECT sql FROM sqlite_master WHERE name = ?", table).Scan(&tableSQL)
 		out["checks "+table] = strings.Join(checkRE.FindAllString(tableSQL, -1), "; ")
-		for _, idx := range strings.Split(strings.TrimSpace(query("SELECT name FROM pragma_index_list('"+table+"') ORDER BY name")), "\n") {
+		// AS idx, so query keeps each autoindex's own name.
+		for _, idx := range strings.Split(strings.TrimSpace(query("SELECT name AS idx FROM pragma_index_list('"+table+"') ORDER BY name")), "\n") {
 			if idx == "" {
 				continue
 			}
@@ -336,6 +366,8 @@ func TestAutoincrementSeedsFromAudit(t *testing.T) {
 		{"event run", "drift check 12, mode report", 13},
 		{"sign-in failed", "run 12", 1},
 		{"project edit", "drift check 12", 1},
+		{"plan", "run 9223372036854775807", 1},
+		{"event run", "drift check 9007199254740993, mode report", 1},
 	} {
 		path := openAt(t, 26, fmt.Sprintf(`INSERT INTO projects (id, name, git_url, git_ref, path, conn3x_path, env, created_at, updated_at) VALUES (1, 'p', '', '', '', '', '', '', '');
 			INSERT INTO audit (at, user_name, project_name, action, detail) VALUES ('t', '', '', '%s', '%s');`, c.action, c.detail))
@@ -382,5 +414,22 @@ func TestCopyKeepsFreedIDs(t *testing.T) {
 	}
 	if id, err := dst.CreateRun(ctx, keep, KindPlan, 0); err != nil || id <= goneRun {
 		t.Errorf("run %d after the deleted %d: %v", id, goneRun, err)
+	}
+}
+
+// An audit user or project ID past 2^53 isn't one the store gave out, so
+// it doesn't use up the sequence.
+func TestAutoincrementSeedSkipsHuge(t *testing.T) {
+	s, err := Open(openAt(t, 26, "INSERT INTO audit (at, user_id, user_name, project_id, project_name, action, detail) VALUES ('t', 9223372036854775807, '', 9007199254740993, '', 'a', ''), ('t', 5, '', 6, '', 'a', '');"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if id, err := s.CreateProject(ctx, Project{Name: "p"}); err != nil || id != 7 {
+		t.Errorf("project %d: %v", id, err)
+	}
+	if id, err := s.CreateUser(ctx, "u", "pw"); err != nil || id != 6 {
+		t.Errorf("user %d: %v", id, err)
 	}
 }

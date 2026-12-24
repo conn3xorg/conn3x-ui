@@ -312,7 +312,11 @@ var migrations = []string{
 	// rows, IDs, indexes and triggers; migrate runs it with foreign keys
 	// off, so dropping the old table deletes nothing that points at it.
 	// The sequences start past the highest ID the rows or the audit log
-	// have seen, so IDs freed before this aren't handed out either.
+	// have seen, so freed user, project and audited run IDs stay retired.
+	// Event rule, API token and unaudited run IDs freed before this left
+	// no trace and can be handed out once more; from here on none are.
+	// An audit value past 2^53 isn't a real ID and would only use up the
+	// sequence, so it's skipped.
 	`CREATE TABLE new_users (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		name TEXT NOT NULL UNIQUE,
@@ -446,12 +450,13 @@ var migrations = []string{
 
 	DELETE FROM sqlite_sequence;
 	INSERT INTO sqlite_sequence (name, seq) VALUES
-		('users', max(COALESCE((SELECT MAX(id) FROM users), 0), COALESCE((SELECT MAX(user_id) FROM audit), 0))),
-		('projects', max(COALESCE((SELECT MAX(id) FROM projects), 0), COALESCE((SELECT MAX(project_id) FROM audit), 0))),
+		('users', max(COALESCE((SELECT MAX(id) FROM users), 0), COALESCE((SELECT MAX(user_id) FROM audit WHERE user_id <= 9007199254740992), 0))),
+		('projects', max(COALESCE((SELECT MAX(id) FROM projects), 0), COALESCE((SELECT MAX(project_id) FROM audit WHERE project_id <= 9007199254740992), 0))),
 		('event_rules', COALESCE((SELECT MAX(id) FROM event_rules), 0)),
-		('runs', max(COALESCE((SELECT MAX(id) FROM runs), 0),
-			COALESCE((SELECT MAX(CAST(substr(detail, 5) AS INTEGER)) FROM audit WHERE action IN ('plan', 'apply', 'drift check', 'cancel', 'stop now') AND detail LIKE 'run %'), 0),
-			COALESCE((SELECT MAX(CAST(substr(detail, 13) AS INTEGER)) FROM audit WHERE action = 'event run' AND detail LIKE 'drift check %'), 0))),
+		('runs', max(COALESCE((SELECT MAX(id) FROM runs), 0), COALESCE((SELECT MAX(n) FROM (
+			SELECT CAST(substr(detail, 5) AS INTEGER) AS n FROM audit WHERE action IN ('plan', 'apply', 'drift check', 'cancel', 'stop now') AND detail LIKE 'run %'
+			UNION ALL SELECT CAST(substr(detail, 13) AS INTEGER) FROM audit WHERE action = 'event run' AND detail LIKE 'drift check %'
+		) WHERE n <= 9007199254740992), 0))),
 		('api_tokens', COALESCE((SELECT MAX(id) FROM api_tokens), 0));`,
 }
 
@@ -488,20 +493,19 @@ func Open(path string) (*Store, error) {
 	// write from ever seeing SQLITE_BUSY from our own reads.
 	sqlDB.SetMaxOpenConns(1)
 	s := &Store{db: &db{DB: sqlDB}, instance: Token(8)}
-	if err := s.migrate(); err != nil {
-		sqlDB.Close()
-		return nil, err
+	if err := s.migrate(path); err != nil {
+		return nil, errors.Join(err, sqlDB.Close())
 	}
 	return s, nil
 }
 
-func (s *Store) migrate() error {
+func (s *Store) migrate(path string) (err error) {
 	ctx := context.Background()
-	conn, err := s.db.DB.Conn(ctx)
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() { err = errors.Join(err, conn.Close()) }()
 	var version int
 	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
@@ -518,34 +522,76 @@ func (s *Store) migrate() error {
 		return err
 	}
 	for i := version; i < len(migrations); i++ {
-		tx, err := conn.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(migrations[i]); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("migration %d: %w", i+1, err)
-		}
-		var table string
-		var rowid, parent, fk any
-		switch err := tx.QueryRow("PRAGMA foreign_key_check").Scan(&table, &rowid, &parent, &fk); {
-		case err == nil:
-			tx.Rollback()
-			return fmt.Errorf("migration %d: %s row %v points at a %v that isn't there", i+1, table, rowid, parent)
-		case !errors.Is(err, sql.ErrNoRows):
-			tx.Rollback()
-			return err
-		}
-		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
+		if err := migrateOne(ctx, conn, i, path); err != nil {
 			return err
 		}
 	}
 	_, err = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
 	return err
+}
+
+// migrateOne runs migration i+1 in a transaction, and rolls it back if it
+// fails or leaves a row pointing at one that isn't there.
+func migrateOne(ctx context.Context, conn *sql.Conn, i int, path string) (err error) {
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tx.Rollback())
+		}
+	}()
+	if _, err := tx.Exec(migrations[i]); err != nil {
+		return fmt.Errorf("migration %d: %w", i+1, err)
+	}
+	if err := danglingRow(tx, i, path); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// danglingRow is nil unless foreign_key_check finds a row pointing at one
+// that isn't there after migration i+1, and then says how to remove it:
+// by rowid, or for a table without one, by the foreign key.
+func danglingRow(tx *sql.Tx, i int, path string) error {
+	rows, err := tx.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		return err
+	}
+	var table, parent string
+	var rowid any
+	var fk int
+	for rows.Next() {
+		var t, p string
+		var r any
+		var f int
+		if err := rows.Scan(&t, &r, &p, &f); err != nil {
+			return errors.Join(err, rows.Close())
+		}
+		if table == "" || rowid == nil && r != nil {
+			table, rowid, parent, fk = t, r, p, f
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || table == "" {
+		return err
+	}
+	file := "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+	where := fmt.Sprintf("rowid = %v", rowid)
+	if rowid == nil {
+		var from, to string
+		if err := tx.QueryRow("SELECT \"from\", \"to\" FROM pragma_foreign_key_list(?) WHERE id = ?", table, fk).Scan(&from, &to); err != nil {
+			return err
+		}
+		where = fmt.Sprintf("%s NOT IN (SELECT %s FROM %s)", from, to, parent)
+	}
+	return fmt.Errorf("migration %d: a %s row (%s) points at a %s row that isn't there, so nothing changed and the store is still at version %d. "+
+		"Stop the UI, back up %s first, then run: sqlite3 %s 'PRAGMA foreign_keys = ON; DELETE FROM %s WHERE %s;' and start the UI again. "+
+		"sqlite3 %s 'PRAGMA foreign_key_check;' lists any others",
+		i+1, table, where, parent, i, path, file, table, where, file)
 }
 
 // Close closes the database.
