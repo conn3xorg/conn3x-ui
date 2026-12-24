@@ -517,12 +517,12 @@ func TestPlanLimit(t *testing.T) {
 	for _, pattern := range []string{"web*", "web1 -destroy", " web3 "} {
 		runPath, events := startLimitedPlan(pattern)
 		want := strings.TrimSpace(pattern)
-		wantCmd := fmt.Sprintf("conn3x plan -input=false -out=plan.bin -limit=%q", want)
+		wantCmd := fmt.Sprintf("conn3x plan -input=false -no-color -out=plan.bin -limit=%q", want)
 		if joined := strings.Join(events, "\n"); !strings.Contains(joined, wantCmd) {
 			t.Errorf("plan did not log quoted -limit argument %q:\n%s", wantCmd, joined)
 		} else if strings.Contains(joined, " -limit="+want) {
 			t.Errorf("plan logged unquoted -limit=%s:\n%s", want, joined)
-		} else if !strings.Contains(joined, `arguments ["-json","-input=false","-out=plan.bin","-limit=`+want+`"]`) {
+		} else if !strings.Contains(joined, `arguments ["-json","-input=false","-no-color","-out=plan.bin","-limit=`+want+`"]`) {
 			t.Errorf("limit %q was not passed as one argument:\n%s", want, joined)
 		}
 		runID, _ := strconv.ParseInt(strings.TrimPrefix(runPath, "/runs/"), 10, 64)
@@ -665,7 +665,7 @@ func TestApplyFromBrowser(t *testing.T) {
 	sha2 := commit(t, repo, map[string]string{"circuits/marker.txt": "two\n"})
 	applyPath, events := e.apply(t, planPath)
 	joined := strings.Join(events, "\n")
-	for _, want := range []string{"git fetch --depth 1 origin " + sha1, "at commit " + sha1, "marker one", "conn3x apply -input=false -report=report.json plan.bin (plan 1)", "web2 build", "Apply complete"} {
+	for _, want := range []string{"git fetch --depth 1 origin " + sha1, "at commit " + sha1, "marker one", "conn3x apply -input=false -no-color -report=report.json plan.bin (plan 1)", "web2 build", "Apply complete"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("apply events lack %q:\n%s", want, joined)
 		}
@@ -1093,6 +1093,63 @@ func TestLineText(t *testing.T) {
 	}
 	if got := lineText([]byte("panic: boom")); got != "panic: boom" {
 		t.Errorf("%q", got)
+	}
+	d, _ = json.Marshal(map[string]any{"@message": "\x1b[1mError:\x1b[0m x", "diagnostic": map[string]string{"detail": "see \x1b]8;;https://example.com\x1b\\docs\x1b]8;;\x1b\\"}})
+	if got := lineText(d); got != "Error: x\nsee docs" {
+		t.Errorf("%q", got)
+	}
+	if got := lineText([]byte("\x1b[31mpanic: boom\x1b[0m")); got != "panic: boom" {
+		t.Errorf("%q", got)
+	}
+}
+
+// A run stored before -no-color, with escapes in its lines, reads cleanly
+// on the run page and in its stream, and no escape reaches either.
+func TestOldRunOutputShownClean(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	ctx := context.Background()
+	path := e.createProject(t, "old", "https://example.invalid/repo", "", "", "")
+	projectID, err := strconv.ParseInt(strings.TrimPrefix(path, "/projects/"), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := e.st.CreateRun(ctx, projectID, store.KindPlan, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.StartRun(ctx, runID); err != nil {
+		t.Fatal(err)
+	}
+	link, _ := json.Marshal(map[string]any{"type": "conn3x_ui", "@message": "stderr: \x1b]8;;javascript:alert(1)\x1b\\<b>x</b>\x1b]8;;\x1b\\ \x1b[1"})
+	for _, l := range [][]byte{
+		[]byte(`{"type":"conn3x_ui","@message":"stderr: \u001b[31m│\u001b[0m \u001b[0m\u001b[1m\u001b[31mError: x"}`),
+		link,
+		[]byte("\x1b[1mpanic: boom\x1b[0m"),
+	} {
+		if _, err := e.st.AppendEvent(ctx, runID, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.st.FinishRun(ctx, runID, store.StatusFailed, ""); err != nil {
+		t.Fatal(err)
+	}
+	runPath := "/runs/" + strconv.FormatInt(runID, 10)
+	_, page := e.get(runPath)
+	_, stream := e.get(runPath + "/events")
+	for name, body := range map[string]string{"page": page, "stream": stream} {
+		if strings.IndexByte(body, 0x1b) >= 0 || strings.Contains(body, "javascript:") {
+			t.Errorf("%s holds an escape or its link:\n%q", name, body)
+		}
+		for _, want := range []string{"stderr: │ Error: x", "panic: boom"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s lacks %q:\n%s", name, want, body)
+			}
+		}
+	}
+	// The stream is text the page appends as text; the page escapes it.
+	if strings.Contains(page, "<b>") || !strings.Contains(page, "stderr: &lt;b&gt;x&lt;/b&gt;") {
+		t.Errorf("page doesn't escape the link text:\n%s", page)
 	}
 }
 

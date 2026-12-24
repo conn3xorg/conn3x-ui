@@ -71,6 +71,16 @@ func TestMain(m *testing.M) {
 		}
 	}
 	fmt.Fprintln(out, testVersionLine)
+	if mode == "color" {
+		// Coloured stderr unless -no-color, as conn3x writes it, then a
+		// line with escapes -no-color can't stop, as a provider may write.
+		if slices.Contains(os.Args, "-no-color") {
+			fmt.Fprintf(os.Stderr, "%s plain\n", os.Args[1])
+		} else {
+			fmt.Fprintf(os.Stderr, "\x1b[31m%s coloured\x1b[0m\n", os.Args[1])
+		}
+		fmt.Fprint(os.Stderr, "\x1b[31m│\x1b[0m \x1b[0m\x1b[1m\x1b[31mError: x\n")
+	}
 	switch os.Args[1] {
 	case "init":
 		os.MkdirAll(".terraform", 0o755)

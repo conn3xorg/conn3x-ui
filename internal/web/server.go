@@ -1186,8 +1186,13 @@ func (s *Server) pollEvents(w http.ResponseWriter, r *http.Request, runID, after
 }
 
 // lineText is a stream line as a person reads it: the message, with a
-// diagnostic's detail, or the raw line when it isn't JSON.
+// diagnostic's detail, or the raw line when it isn't JSON. Terminal
+// escapes go, for runs stored before conn3x got -no-color.
 func lineText(line []byte) string {
+	return run.StripANSI(rawLineText(line))
+}
+
+func rawLineText(line []byte) string {
 	var ev struct {
 		Message    string `json:"@message"`
 		Diagnostic *struct {

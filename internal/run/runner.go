@@ -888,8 +888,8 @@ func (r *Runner) doPlan(ctx context.Context, id int64, p store.Project, env []st
 	if err != nil {
 		return err
 	}
-	r.note(id, "conn3x init -input=false")
-	if err := c.Run(ctx, r.record(id), "init", "-input=false"); err != nil {
+	r.note(id, "conn3x init -input=false -no-color")
+	if err := c.Run(ctx, r.record(id), "init", "-input=false", "-no-color"); err != nil {
 		return fmt.Errorf("init: %w", err)
 	}
 	// init writes the backend it configured here; no file means the default,
@@ -900,7 +900,7 @@ func (r *Runner) doPlan(ctx context.Context, id int64, p store.Project, env []st
 	} else if t == "local" {
 		return ErrLocalState
 	}
-	args := append([]string{"plan", "-input=false", "-out=plan.bin"}, limit...)
+	args := append([]string{"plan", "-input=false", "-no-color", "-out=plan.bin"}, limit...)
 	r.note(id, conn3xCommandLine(args))
 	unmatched := limitUnmatched{fromEvent: fromEvent}
 	planErr := c.Run(ctx, unmatched.watch(r.record(id)), args[0], args[1:]...)
@@ -939,8 +939,8 @@ func (r *Runner) doDrift(ctx context.Context, id int64, p store.Project, env []s
 	if err != nil {
 		return err
 	}
-	r.note(id, "conn3x init -input=false")
-	if err := c.Run(ctx, r.record(id), "init", "-input=false"); err != nil {
+	r.note(id, "conn3x init -input=false -no-color")
+	if err := c.Run(ctx, r.record(id), "init", "-input=false", "-no-color"); err != nil {
 		return fmt.Errorf("init: %w", err)
 	}
 	if t, err := backendType(work); err != nil {
@@ -948,7 +948,7 @@ func (r *Runner) doDrift(ctx context.Context, id int64, p store.Project, env []s
 	} else if t == "local" {
 		return ErrLocalState
 	}
-	args := append([]string{"plan", "-refresh-only", "-detailed-exitcode", "-input=false", "-out=plan.bin"}, limit...)
+	args := append([]string{"plan", "-refresh-only", "-detailed-exitcode", "-input=false", "-no-color", "-out=plan.bin"}, limit...)
 	r.note(id, conn3xCommandLine(args))
 	outcome := store.OutcomeClean
 	unmatched := limitUnmatched{fromEvent: fromEvent}
@@ -1005,16 +1005,16 @@ func (r *Runner) doApply(ctx context.Context, id int64, p store.Project, plan st
 	if err != nil {
 		return err
 	}
-	r.note(id, "conn3x init -input=false")
-	if err := c.Run(ctx, r.record(id), "init", "-input=false"); err != nil {
+	r.note(id, "conn3x init -input=false -no-color")
+	if err := c.Run(ctx, r.record(id), "init", "-input=false", "-no-color"); err != nil {
 		return fmt.Errorf("init: %w", err)
 	}
-	r.note(id, fmt.Sprintf("conn3x apply -input=false -report=report.json plan.bin (plan %d)", plan.ID))
+	r.note(id, fmt.Sprintf("conn3x apply -input=false -no-color -report=report.json plan.bin (plan %d)", plan.ID))
 	// -report doesn't go with -json, so the stream goes to a file instead.
 	// The report is written in the checkout, since a sandboxed run can't
 	// write to the data directory, and copied there after, even when the
 	// apply failed part way.
-	applyErr := c.RunInto(ctx, r.record(id), filepath.Join(work, "stream.json"), "apply", "-input=false", "-report=report.json", "plan.bin")
+	applyErr := c.RunInto(ctx, r.record(id), filepath.Join(work, "stream.json"), "apply", "-input=false", "-no-color", "-report=report.json", "plan.bin")
 	if err := r.keepFile(id, "report.json", filepath.Join(work, "report.json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -1212,7 +1212,8 @@ func (r *Runner) Subscribe(runID int64) (lines <-chan Line, stop func()) {
 	}
 }
 
-// noteWriter turns conn3x's stderr into conn3x_ui lines.
+// noteWriter turns conn3x's stderr into conn3x_ui lines, without the
+// terminal escapes a provider or an older conn3x may still write.
 type noteWriter struct {
 	r  *Runner
 	id int64
@@ -1220,7 +1221,7 @@ type noteWriter struct {
 
 func (w noteWriter) Write(b []byte) (int, error) {
 	for _, l := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
-		if l != "" {
+		if l = StripANSI(l); l != "" {
 			w.r.note(w.id, "stderr: "+l)
 		}
 	}
