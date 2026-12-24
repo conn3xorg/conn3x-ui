@@ -286,24 +286,28 @@ func (r *Runner) watchCancels(ctx context.Context) {
 		case <-t.C:
 		}
 		r.mu.Lock()
-		n := len(r.cancels)
+		n := len(r.active)
 		r.mu.Unlock()
 		if n == 0 {
 			continue
 		}
-		ids, err := r.Store.CancelRequests(ctx)
+		reqs, err := r.Store.CancelRequests(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
 				r.Log.Printf("cancel: %v", err)
 			}
 			continue
 		}
+		mine := map[int64]*control{}
 		r.mu.Lock()
-		for _, id := range ids {
-			if cancel := r.cancels[id]; cancel != nil {
-				cancel(ErrCancelled)
+		for id := range reqs {
+			if c := r.active[id]; c != nil {
+				mine[id] = c
 			}
 		}
 		r.mu.Unlock()
+		for id, c := range mine {
+			r.interrupt(id, c, reqs[id])
+		}
 	}
 }

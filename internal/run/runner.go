@@ -58,12 +58,13 @@ type Runner struct {
 		Send(to []string, subject, body string) error
 	}
 
-	ctx     context.Context
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	locks   map[int64]*sync.Mutex
-	subs    map[int64]map[chan Line]struct{}
-	cancels map[int64]context.CancelCauseFunc
+	ctx   context.Context
+	wg    sync.WaitGroup
+	mu    sync.Mutex
+	locks map[int64]*sync.Mutex
+	subs  map[int64]map[chan Line]struct{}
+	// active is how each run in progress here is stopped.
+	active map[int64]*control
 	// hide replaces each running run's credential values in its log.
 	hide map[int64]*strings.Replacer
 	// splayed is when each project's due drift check starts, once its
@@ -86,7 +87,7 @@ type Runner struct {
 // instance's lease, as they'd then end its runs.
 func New(ctx context.Context, st *store.Store, dataDir string) (*Runner, error) {
 	r := &Runner{Store: st, DataDir: dataDir, Log: log.Default(), ctx: ctx,
-		locks: map[int64]*sync.Mutex{}, subs: map[int64]map[chan Line]struct{}{}, cancels: map[int64]context.CancelCauseFunc{}, hide: map[int64]*strings.Replacer{}, splayed: map[int64]time.Time{}, reaping: map[int64]bool{}, Retention: 90 * 24 * time.Hour, instance: st.Instance()}
+		locks: map[int64]*sync.Mutex{}, subs: map[int64]map[chan Line]struct{}{}, active: map[int64]*control{}, hide: map[int64]*strings.Replacer{}, splayed: map[int64]time.Time{}, reaping: map[int64]bool{}, Retention: 90 * 24 * time.Hour, instance: st.Instance()}
 	if err := r.beat(); err != nil {
 		return nil, err
 	}
@@ -339,28 +340,109 @@ func PlanVarEnv(p store.Project, vars map[string]string) ([]string, error) {
 // ErrCancelled is why a run's context ended when somebody pressed Cancel.
 var ErrCancelled = errors.New("cancelled")
 
-// Cancel interrupts a queued or running run. conn3x gets an interrupt, as
-// Ctrl-C would, so it releases its state lock. A run that isn't running
-// is store.ErrNotFound.
-func (r *Runner) Cancel(runID int64) error {
+// cancelGrace is how long conn3x gets after the first interrupt before
+// it's killed: Conn3x's own 10 minutes for running steps to finish
+// (conn3xorg/conn3x#2345), and a minute to save the state and exit.
+// Hardcoded, as anything that shapes a run would be site-admin only.
+var cancelGrace = 11 * time.Minute
+
+// control is how a run in progress is stopped.
+type control struct {
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	// stopNow is closed, once, for conn3x's second interrupt.
+	stopNow   chan struct{}
+	cancelled sync.Once
+	stopped   sync.Once
+}
+
+// Cancel stops a queued or running run, in two steps, as Conn3x v0.64.0
+// takes two Ctrl-Cs. The first, Cancel, interrupts conn3x once: it starts
+// no new step, lets the running ones finish, kills any still running 10
+// minutes later, saves the state and releases its lock. It's killed if
+// it's still going after cancelGrace. now, Stop now, interrupts it a
+// second time, which kills the running steps at once and saves the
+// state; conn3x-exec kills it if it hasn't exited 30 s after that. A run
+// that isn't running is store.ErrNotFound.
+func (r *Runner) Cancel(runID int64, now bool) error {
 	r.mu.Lock()
-	cancel := r.cancels[runID]
+	c := r.active[runID]
 	r.mu.Unlock()
-	if cancel == nil && r.Store.Shared() {
+	if c != nil {
+		r.interrupt(runID, c, now)
+	}
+	if !r.Store.Shared() {
+		if c == nil {
+			return store.ErrNotFound
+		}
+		return nil
+	}
+	bg := context.Background()
+	if c == nil {
 		// Nobody to hear it when the run's instance stopped: end it here.
-		if ended, err := r.Store.EndOrphans(context.Background(), runID, store.StatusCancelled, "", noteLine("Cancelled")); err != nil || len(ended) > 0 {
-			return err
-		}
-		// Another instance may have it; it hears through watchCancels.
-		if ok, err := r.Store.RequestCancel(context.Background(), runID); err != nil || ok {
+		if ended, err := r.Store.EndOrphans(bg, runID, store.StatusCancelled, "", noteLine("Cancelled")); err != nil || len(ended) > 0 {
 			return err
 		}
 	}
-	if cancel == nil {
-		return store.ErrNotFound
+	// Another instance may have it; it hears through watchCancels. This
+	// instance's own runs are asked too, so every instance's run page
+	// shows it's stopping.
+	ok, err := r.Store.RequestCancel(bg, runID, now)
+	if c != nil {
+		if err != nil {
+			r.Log.Printf("run %d: cancel: %v", runID, err)
+		}
+		return nil
 	}
-	cancel(ErrCancelled)
-	return nil
+	if err != nil || ok {
+		return err
+	}
+	return store.ErrNotFound
+}
+
+// interrupt cancels run id, the first time, and stops it now with now.
+func (r *Runner) interrupt(id int64, c *control, now bool) {
+	c.cancelled.Do(func() {
+		c.cancel(ErrCancelled)
+		if context.Cause(c.ctx) == ErrCancelled {
+			r.note(id, "Cancel: no new step starts. Steps already running get up to 10 minutes to finish; Stop now kills them at once. Either way, Conn3x saves the state.")
+		}
+	})
+	if now {
+		r.stop(id, c, "Stop now: Conn3x kills the running steps and saves the state.")
+	}
+}
+
+// stop sends run id's conn3x its second interrupt, the first time,
+// noting why in the run's log unless why is empty.
+func (r *Runner) stop(id int64, c *control, why string) {
+	c.stopped.Do(func() {
+		close(c.stopNow)
+		if why != "" {
+			r.note(id, why)
+		}
+	})
+}
+
+// Stopping says whether somebody pressed Cancel on run id, so its running
+// steps are finishing, and whether Stop now too.
+func (r *Runner) Stopping(ctx context.Context, id int64) (cancelled, now bool, err error) {
+	r.mu.Lock()
+	c := r.active[id]
+	r.mu.Unlock()
+	if c != nil && context.Cause(c.ctx) == ErrCancelled {
+		cancelled = true
+		select {
+		case <-c.stopNow:
+			now = true
+		default:
+		}
+	}
+	if !r.Store.Shared() || now {
+		return cancelled, now, nil
+	}
+	sc, sn, err := r.Store.CancelRequested(ctx, id)
+	return cancelled || sc, now || sn, err
 }
 
 func (r *Runner) lock(projectID int64) *sync.Mutex {
@@ -380,12 +462,18 @@ func (r *Runner) lock(projectID int64) *sync.Mutex {
 // anybody about.
 func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env []string) error) bool {
 	ctx, cancel := context.WithCancelCause(r.ctx)
+	c := &control{ctx: ctx, cancel: cancel, stopNow: make(chan struct{})}
 	r.mu.Lock()
-	r.cancels[id] = cancel
+	r.active[id] = c
 	r.mu.Unlock()
+	// The UI shutting down stops its runs now, state saved, rather than
+	// wait up to 10 minutes for their running steps.
+	defer context.AfterFunc(r.ctx, func() {
+		r.stop(id, c, "The UI is shutting down: Conn3x kills the running steps and saves the state.")
+	})()
 	defer func() {
 		r.mu.Lock()
-		delete(r.cancels, id)
+		delete(r.active, id)
 		delete(r.hide, id)
 		r.mu.Unlock()
 		cancel(nil)
@@ -394,7 +482,9 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 	m := r.lock(p.ID)
 	m.Lock()
 	defer m.Unlock()
-	release, err := r.hold(ctx, id, p.ID, cancel)
+	// A lost lease stops the run now too: another instance may soon run
+	// the project, so the steps can't be left to finish.
+	release, err := r.hold(ctx, id, p.ID, func(err error) { cancel(err); r.stop(id, c, "") })
 	if err == nil {
 		defer release()
 		if started, err := r.Store.StartRun(bg, id); err != nil {
@@ -431,7 +521,7 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 	// there's nothing to cancel, as it will once done() has run, instead of
 	// cancelling a context nothing uses and logging it as cancelled.
 	r.mu.Lock()
-	delete(r.cancels, id)
+	delete(r.active, id)
 	r.mu.Unlock()
 	if finished {
 		if err := r.saveHosts(bg, id, p.ID); err != nil {
@@ -485,7 +575,7 @@ func (r *Runner) done(id int64) {
 	r.mu.Lock()
 	// Before anyone hears it's done, so a Cancel after that finds nothing
 	// to cancel and says so, instead of cancelling a run that has ended.
-	delete(r.cancels, id)
+	delete(r.active, id)
 	for ch := range r.subs[id] {
 		ch <- Line{Done: true}
 		close(ch)
@@ -939,7 +1029,12 @@ func (r *Runner) doApply(ctx context.Context, id int64, p store.Project, plan st
 // only the system's directories, its credential files and a few of the
 // home directory's settings.
 func (r *Runner) conn3x(id int64, p store.Project, tmp, work string, env []string) (*conn3xexec.Conn3x, error) {
-	c := &conn3xexec.Conn3x{Path: p.Conn3xPath, Dir: work, Env: env, Stderr: noteWriter{r, id}}
+	c := &conn3xexec.Conn3x{Path: p.Conn3xPath, Dir: work, Env: env, Stderr: noteWriter{r, id}, Grace: cancelGrace}
+	r.mu.Lock()
+	if ctl := r.active[id]; ctl != nil {
+		c.Stop = ctl.stopNow
+	}
+	r.mu.Unlock()
 	if !r.Sandbox {
 		return c, nil
 	}

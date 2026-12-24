@@ -106,6 +106,7 @@ func TestRoles(t *testing.T) {
 	}{
 		{project + "/plan", store.RolePlanner},
 		{plan1 + "/cancel", store.RolePlanner},
+		{plan1 + "/stop", store.RolePlanner},
 		{project, store.RoleAdmin},
 		{project + "/credentials", store.RoleAdmin},
 		{project + "/credentials/x/delete", store.RoleAdmin},
@@ -172,8 +173,27 @@ func TestRoles(t *testing.T) {
 		t.Fatalf("self_apply: %d", resp.StatusCode)
 	}
 	plan, _ = planner.plan(t, project)
-	if _, events := planner.apply(t, plan); !strings.Contains(strings.Join(events, "\n"), "Apply complete") {
+	apply, events := planner.apply(t, plan)
+	if !strings.Contains(strings.Join(events, "\n"), "Apply complete") {
 		t.Errorf("planner's own apply with self_apply:\n%s", strings.Join(events, "\n"))
+	}
+
+	// Stop now takes exactly what Cancel takes: the role (a planner's for a
+	// plan, an approver's for an apply), a session and its CSRF token.
+	anon := newClient(t, e.base)
+	for _, run := range []string{plan1, apply} {
+		for who, c := range map[string]*client{"viewer": viewer, "planner": planner, "approver": approver, "admin": padmin, "outsider": outsider, "signed out": anon} {
+			token := ""
+			if c != anon {
+				token = c.csrf("/")
+			}
+			for _, form := range []url.Values{{"csrf": {token}}, {}} {
+				cancel, stop := c.post(run+"/cancel", form), c.post(run+"/stop", form)
+				if cancel.StatusCode != stop.StatusCode || cancel.Header.Get("Location") != stop.Header.Get("Location") {
+					t.Errorf("%s on %s, form %v: Cancel %d %q, Stop now %d %q", who, run, form, cancel.StatusCode, cancel.Header.Get("Location"), stop.StatusCode, stop.Header.Get("Location"))
+				}
+			}
+		}
 	}
 
 	// A role taken away takes the project with it.

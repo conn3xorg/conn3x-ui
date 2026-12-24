@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/conn3xorg/conn3x-ui/internal/store"
 )
@@ -29,6 +30,26 @@ const testVersionLine = `{"@level":"info","@message":"Conn3x v0.21.0","conn3x":"
 func waitForInterrupt(ch chan os.Signal, out io.Writer) {
 	<-ch
 	fmt.Fprintln(out, `{"@level":"error","@message":"Error: Interrupted","type":"diagnostic","diagnostic":{"severity":"error","summary":"Interrupted","detail":"the run was stopped"}}`)
+	os.Exit(1)
+}
+
+// twoStep stands in for Conn3x v0.64.0's two interrupts. "plan_finishing"
+// says so at the first and lets its running step finish, 32 s later,
+// unless a second interrupt kills it first. "plan_deaf" ignores both.
+func twoStep(mode string, ch chan os.Signal, out io.Writer) {
+	if mode == "plan_deaf" {
+		signal.Ignore(os.Interrupt)
+		fmt.Fprintln(out, `{"type":"conn3x_fake","@message":"deaf"}`)
+		time.Sleep(time.Hour)
+	}
+	<-ch
+	fmt.Fprintln(out, `{"type":"conn3x_fake","@message":"first interrupt: running steps are finishing"}`)
+	select {
+	case <-ch:
+		fmt.Fprintln(out, `{"type":"conn3x_fake","@message":"second interrupt: running steps killed, state saved"}`)
+	case <-time.After(32 * time.Second):
+		fmt.Fprintln(out, `{"type":"conn3x_fake","@message":"running steps finished, state saved"}`)
+	}
 	os.Exit(1)
 }
 
@@ -57,6 +78,9 @@ func TestMain(m *testing.M) {
 	case "plan":
 		if mode == "plan_hang" || mode == "drift_hang" {
 			waitForInterrupt(interrupt, out)
+		}
+		if mode == "plan_finishing" || mode == "plan_deaf" {
+			twoStep(mode, interrupt, out)
 		}
 		if mode == "plan_fail" {
 			fmt.Fprintln(out, `{"@level":"error","@message":"Error: bad config","type":"diagnostic","diagnostic":{"severity":"error","summary":"bad config","detail":""}}`)
@@ -519,7 +543,7 @@ func TestNotifyQuiet(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitForSecondVersion(t, st, runner, planID)
-		if err := runner.Cancel(planID); err != nil {
+		if err := runner.Cancel(planID, false); err != nil {
 			t.Fatal(err)
 		}
 		runner.Wait()
@@ -561,7 +585,7 @@ func TestNotifyQuiet(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitForSecondVersion(t, st, runner, applyID)
-		if err := runner.Cancel(applyID); err != nil {
+		if err := runner.Cancel(applyID, false); err != nil {
 			t.Fatal(err)
 		}
 		runner.Wait()

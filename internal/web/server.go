@@ -119,7 +119,8 @@ func New(st *store.Store, rn *run.Runner) *Server {
 	s.mux.HandleFunc("GET /runs/{id}", s.runPage)
 	s.mux.HandleFunc("GET /runs/{id}/report", s.runReport)
 	s.mux.HandleFunc("POST /runs/{id}/apply", s.startApply)
-	s.mux.HandleFunc("POST /runs/{id}/cancel", s.cancelRun)
+	s.mux.HandleFunc("POST /runs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) { s.cancelRun(w, r, false) })
+	s.mux.HandleFunc("POST /runs/{id}/stop", func(w http.ResponseWriter, r *http.Request) { s.cancelRun(w, r, true) })
 	s.mux.HandleFunc("GET /runs/{id}/status", s.runStatus)
 	s.mux.HandleFunc("GET /runs/{id}/events", s.runEvents)
 	s.mux.HandleFunc("GET /users", s.users)
@@ -810,6 +811,10 @@ type runData struct {
 	// CanCancel is true when the run is unfinished and this user may
 	// cancel it.
 	CanCancel bool
+	// Cancelled is true when somebody pressed Cancel on the unfinished
+	// run, so its running steps are finishing, and StopNow when somebody
+	// pressed Stop now too.
+	Cancelled, StopNow bool
 	// HasReport is true when the run is an apply that left a -report file.
 	HasReport bool
 	// Event is the body of the event that started the run, if one did.
@@ -863,6 +868,12 @@ func (s *Server) loadRun(w http.ResponseWriter, r *http.Request) (runData, bool)
 	}
 	d.Vars = in.Env
 	d.CanCancel = !d.Run.Finished() && store.RoleAtLeast(d.Role, cancelRole(d.Run))
+	if !d.Run.Finished() {
+		if d.Cancelled, d.StopNow, err = s.Runner.Stopping(r.Context(), d.Run.ID); err != nil {
+			s.fail(w, err)
+			return d, false
+		}
+	}
 	if d.Run.Kind == store.KindPlan && d.Run.Status == store.StatusSucceeded && d.Result.HasChanges() && mayApply(sess(r).user, d.Role, d.Project, d.Run) {
 		if d.CanApply, err = s.Store.Applicable(r.Context(), d.Run.ID); err != nil {
 			s.fail(w, err)
@@ -906,7 +917,8 @@ func (s *Server) startApply(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, fmt.Sprintf("/runs/%d", runID), http.StatusSeeOther)
 }
 
-func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
+// cancelRun is Cancel, and with now Stop now, which takes the same role.
+func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request, now bool) {
 	rn, p, role, ok := s.runAllowed(w, r)
 	if !ok {
 		return
@@ -915,7 +927,7 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 		s.forbid(w, r, fmt.Sprintf("Cancelling this %s needs the %s role on %s.", rn.Kind, cancelRole(rn), p.Name))
 		return
 	}
-	err := s.Runner.Cancel(rn.ID)
+	err := s.Runner.Cancel(rn.ID, now)
 	if errors.Is(err, store.ErrNotFound) {
 		http.Error(w, "this run isn't running", http.StatusConflict)
 		return
@@ -924,7 +936,11 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	s.audit(r.Context(), sess(r).user, p, "cancel", fmt.Sprintf("run %d", rn.ID))
+	action := "cancel"
+	if now {
+		action = "stop now"
+	}
+	s.audit(r.Context(), sess(r).user, p, action, fmt.Sprintf("run %d", rn.ID))
 	http.Redirect(w, r, fmt.Sprintf("/runs/%d", rn.ID), http.StatusSeeOther)
 }
 

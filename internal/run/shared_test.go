@@ -151,13 +151,14 @@ func TestCancelOnAnotherInstance(t *testing.T) {
 	}
 	id, _ := st.CreateRun(ctx, pid, store.KindPlan, 0)
 	runCtx, cancel := context.WithCancelCause(ctx)
+	c := &control{ctx: runCtx, cancel: cancel, stopNow: make(chan struct{})}
 	a.mu.Lock()
-	a.cancels[id] = cancel
+	a.active[id] = c
 	a.mu.Unlock()
 	watched := make(chan struct{})
 	go func() { a.watchCancels(ctx); close(watched) }()
 
-	if err := b.Cancel(id); err != nil {
+	if err := b.Cancel(id, false); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -168,11 +169,34 @@ func TestCancelOnAnotherInstance(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("b's cancel never reached a")
 	}
+	// Both instances' run pages show it finishing its steps.
+	for _, r := range []*Runner{a, b} {
+		if cancelled, now, err := r.Stopping(ctx, id); !cancelled || now || err != nil {
+			t.Errorf("stopping: %v %v %v", cancelled, now, err)
+		}
+	}
+	select {
+	case <-c.stopNow:
+		t.Error("Cancel stopped the run now")
+	case <-time.After(5 * cancelPoll):
+	}
+	// Stop now on b reaches a as the second interrupt.
+	if err := b.Cancel(id, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-c.stopNow:
+	case <-time.After(5 * time.Second):
+		t.Error("b's Stop now never reached a")
+	}
+	if cancelled, now, err := b.Stopping(ctx, id); !cancelled || !now || err != nil {
+		t.Errorf("stopping now: %v %v %v", cancelled, now, err)
+	}
 	stop()
 	<-watched
 
 	st.FinishRun(context.Background(), id, store.StatusCancelled, "")
-	if err := b.Cancel(id); !errors.Is(err, store.ErrNotFound) {
+	if err := b.Cancel(id, false); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("cancel of a finished run: %v", err)
 	}
 }
@@ -295,7 +319,7 @@ func TestReap(t *testing.T) {
 	}
 
 	orphan := run(gone, false)
-	if err := b.Cancel(orphan); err != nil {
+	if err := b.Cancel(orphan, false); err != nil {
 		t.Fatal(err)
 	}
 	if r := status(orphan); r.Status != store.StatusCancelled {
