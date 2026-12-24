@@ -53,6 +53,9 @@ type Action struct {
 	Reason  string
 	Outcome string
 	Elapsed float64
+	// Started is true when an apply started the step but no result came,
+	// as when conn3x was killed mid-step: the host may have changed.
+	Started bool
 }
 
 // HasChanges is true when the summary counts anything to do.
@@ -151,7 +154,23 @@ func Group(lines [][]byte) Result {
 			h.Steps = append(h.Steps, Step{Name: step})
 			steps[host][step] = i
 		}
-		h.Steps[i].Actions = append(h.Steps[i].Actions, a)
+		acts := h.Steps[i].Actions
+		if a.Outcome != "" || a.Started {
+			// An apply streams the planned change, then apply_start, then
+			// the result: each marks or takes the place of the same row
+			// (conn3x-ui#113).
+			for j := range acts {
+				if acts[j].Outcome == "" && acts[j].Addr == a.Addr && !(a.Started && acts[j].Started) {
+					if a.Started {
+						acts[j].Started = true
+					} else {
+						acts[j] = a
+					}
+					return
+				}
+			}
+		}
+		h.Steps[i].Actions = append(acts, a)
 	}
 	for _, line := range lines {
 		var ev conn3xexec.Event
@@ -178,12 +197,15 @@ func Group(lines [][]byte) Result {
 				continue
 			}
 			add(ev.Change.Resource, action(ev.Change))
-		case "apply_complete", "apply_errored":
+		case "apply_start", "apply_complete", "apply_errored":
 			if ev.Hook == nil {
 				continue
 			}
 			a := Action{Addr: ev.Hook.Resource.Addr, Action: ev.Hook.Action, Outcome: "ok", Elapsed: ev.Hook.Elapsed}
-			if ev.Type == "apply_errored" {
+			switch ev.Type {
+			case "apply_start":
+				a.Outcome, a.Started = "", true
+			case "apply_errored":
 				a.Outcome = "failed"
 			}
 			if st := ev.Hook.Resource.Step; st != nil {

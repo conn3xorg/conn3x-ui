@@ -56,7 +56,8 @@ func waitForInterrupt(ch chan os.Signal) {
 // reaches it through the project's environment, picks what it does:
 // "plan" configures an http backend and plans and applies, "local" leaves
 // state local, "stale" refuses the apply the way a stale plan is refused,
-// "hang" makes the plan wait for an interrupt, "finishing" for two, "creds" prints the
+// "hang" makes the plan wait for an interrupt, "finishing" for two, "killed"
+// stops the apply mid-step the way a hard kill does, "creds" prints the
 // credentials it was given and fails with one in its error. An apply writes its stream
 // to -json-into and a report to -report, as a real one does. A plan
 // -refresh-only finds nothing, except in "drift", where web1 drifted and,
@@ -186,6 +187,16 @@ func TestMain(m *testing.M) {
 		// The checkout's marker says which commit the apply really ran on.
 		marker, _ := os.ReadFile("marker.txt")
 		fmt.Fprintf(out, `{"@level":"info","@message":"marker %s","type":"conn3x_fake"}`+"\n", strings.TrimSpace(string(marker)))
+		// Like conn3x, the apply streams the saved plan's changes first;
+		// web1's cleanup is never reached.
+		fmt.Fprintln(out, changeLine("web2", "build", "create"))
+		fmt.Fprintln(out, changeLine("web1", "build", "update"))
+		fmt.Fprintln(out, changeLine("web1", "deploy", "create"))
+		fmt.Fprintln(out, changeLine("web1", "cleanup", "create"))
+		if mode == "killed" { // the stream just ends, as when conn3x gets SIGKILL
+			fmt.Fprintln(out, hookLine("apply_start", "web1", "build", "update", 0))
+			os.Exit(137)
+		}
 		fmt.Fprintln(out, hookLine("apply_start", "web2", "build", "create", 0))
 		fmt.Fprintln(out, hookLine("apply_complete", "web2", "build", "create", 1.5))
 		fmt.Fprintln(out, hookLine("apply_complete", "web1", "build", "update", 0.5))
@@ -645,7 +656,8 @@ func TestApplyFromBrowser(t *testing.T) {
 
 	// A finished plan with changes offers Apply.
 	planPath, _ := e.plan(t, project)
-	if _, body := e.get(planPath); !strings.Contains(body, `action="`+planPath+`/apply"`) || strings.Contains(body, "/cancel") {
+	if _, body := e.get(planPath); !strings.Contains(body, `action="`+planPath+`/apply"`) || strings.Contains(body, "/cancel") ||
+		strings.Contains(body, "not reached") || strings.Contains(body, "started, not finished") {
 		t.Errorf("plan page:\n%s", body)
 	}
 
@@ -670,8 +682,18 @@ func TestApplyFromBrowser(t *testing.T) {
 			t.Errorf("apply page lacks %q", want)
 		}
 	}
-	if strings.Contains(body, "/apply\"") || strings.Contains(body, "No changes") {
-		t.Errorf("apply page offers Apply or says no changes:\n%s", body)
+	if strings.Contains(body, "/apply\"") || strings.Contains(body, "No changes") || strings.Contains(body, "started, not finished") {
+		t.Errorf("apply page offers Apply, says no changes or has a step left running:\n%s", body)
+	}
+	// One row per step, the result's; the step never reached says so (conn3x-ui#113).
+	for step, n := range map[string]int{"box.build": 2, "box.deploy": 1, "box.cleanup": 1} {
+		if got := strings.Count(body, `<td class="act">`+step+`</td>`); got != n {
+			t.Errorf("apply page has %d %s rows, want %d:\n%s", got, step, n, body)
+		}
+	}
+	if !strings.Contains(body, `<td class="act">box.cleanup</td><td class="act">create</td>
+        <td><small>not reached</small></td>`) {
+		t.Errorf("apply page doesn't mark the unreached step:\n%s", body)
 	}
 
 	resp, report := e.get(applyPath + "/report")
@@ -707,6 +729,30 @@ func TestApplyFromBrowser(t *testing.T) {
 	}
 	if _, body := e.get(project); !strings.Contains(body, "<td>apply of 1</td>") {
 		t.Errorf("project page lacks the apply:\n%s", body)
+	}
+}
+
+// A step running when conn3x was hard-killed started, and may have changed
+// the host: it says so, and isn't called not reached (conn3x-ui#113).
+func TestApplyKilledMidStep(t *testing.T) {
+	e := setup(t)
+	exe, _ := os.Executable()
+	repo, _ := gitServer(t, map[string]string{"main.tf": "# circuits\n"})
+	e.login(t)
+	project := e.createProject(t, "web", repo, ".", exe, "CONN3X_FAKE=killed")
+	planPath, _ := e.plan(t, project)
+	applyPath, _ := e.apply(t, planPath)
+	_, body := e.get(applyPath)
+	for step, n := range map[string]int{"box.build": 2, "box.deploy": 1, "box.cleanup": 1} {
+		if got := strings.Count(body, `<td class="act">`+step+`</td>`); got != n {
+			t.Errorf("apply page has %d %s rows, want %d:\n%s", got, step, n, body)
+		}
+	}
+	// web1's build started; web2's build, web1's deploy and cleanup didn't.
+	if !strings.Contains(body, `<td class="act">box.build</td><td class="act">update</td>
+        <td><small>started, not finished</small></td>`) ||
+		strings.Count(body, "started, not finished") != 1 || strings.Count(body, "not reached") != 3 {
+		t.Errorf("apply page marks:\n%s", body)
 	}
 }
 

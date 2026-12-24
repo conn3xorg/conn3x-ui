@@ -11,7 +11,7 @@ import (
 )
 
 func change(host, circuit, step, item, action string) []byte {
-	addr := fmt.Sprintf(`conn3x_command.%s__%s[\"%s\"]`, circuit, step, host)
+	addr := fmt.Sprintf(`conn3x_command.%s__%s[\"%s\"]`, circuit, step, key(host, item))
 	conn3x := fmt.Sprintf(`,"conn3x":{"circuit":%q,"step":%q,"host":%q,"item":%q}`, circuit, step, host, item)
 	if host == "" {
 		addr, conn3x = "digitalocean_droplet.web", ""
@@ -53,8 +53,113 @@ func TestGroup(t *testing.T) {
 	}
 }
 
+// key is the instance key: the host, and the item for a step with for_each.
+func key(host, item string) string {
+	if item != "" {
+		return host + "/" + item
+	}
+	return host
+}
+
 func hook(typ, host, step, item, action string, elapsed float64) []byte {
-	return []byte(fmt.Sprintf(`{"type":%q,"hook":{"resource":{"addr":"conn3x_command.box__%s","conn3x":{"circuit":"box","step":%q,"host":%q,"item":%q}},"action":%q,"elapsed_seconds":%g}}`, typ, step, step, host, item, action, elapsed))
+	return []byte(fmt.Sprintf(`{"type":%q,"hook":{"resource":{"addr":"conn3x_command.box__%s[\"%s\"]","conn3x":{"circuit":"box","step":%q,"host":%q,"item":%q}},"action":%q,"elapsed_seconds":%g}}`, typ, step, key(host, item), step, host, item, action, elapsed))
+}
+
+// An apply streams each planned change, then its result: one row per
+// step, the result's, and a planned change with no result stays, with no
+// outcome, so the page can mark it not reached (conn3x-ui#113).
+func TestGroupApplyPlannedThenResult(t *testing.T) {
+	res := Group([][]byte{
+		change("web1", "box", "build", "", "create"),
+		change("web1", "box", "deploy", "a", "create"),
+		change("web1", "box", "deploy", "b", "create"),
+		change("web1", "box", "cleanup", "", "create"),
+		hook("apply_start", "web1", "build", "", "create", 0),
+		hook("apply_complete", "web1", "build", "", "create", 5),
+		hook("apply_complete", "web1", "deploy", "b", "create", 1),
+		hook("apply_errored", "web1", "deploy", "a", "create", 2),
+	})
+	if len(res.Hosts) != 1 || len(res.Hosts[0].Steps) != 3 {
+		t.Fatalf("%+v", res.Hosts)
+	}
+	build, deploy, cleanup := res.Hosts[0].Steps[0].Actions, res.Hosts[0].Steps[1].Actions, res.Hosts[0].Steps[2].Actions
+	if len(build) != 1 || build[0].Outcome != "ok" || build[0].Elapsed != 5 {
+		t.Errorf("build %+v", build)
+	}
+	if len(deploy) != 2 || deploy[0].Item != "a" || deploy[0].Outcome != "failed" || deploy[1].Item != "b" || deploy[1].Outcome != "ok" {
+		t.Errorf("deploy %+v", deploy)
+	}
+	if len(cleanup) != 1 || cleanup[0].Outcome != "" {
+		t.Errorf("cleanup %+v", cleanup)
+	}
+	if got := res.StepResults(); len(got) != 3 {
+		t.Errorf("step results %+v", got)
+	}
+}
+
+// A replace starts and finishes twice on one address: the first result
+// takes the planned row, the second gets its own.
+func TestGroupApplyReplace(t *testing.T) {
+	res := Group([][]byte{
+		change("web1", "box", "build", "", "replace"),
+		hook("apply_start", "web1", "build", "", "delete", 0),
+		hook("apply_complete", "web1", "build", "", "delete", 1),
+		hook("apply_start", "web1", "build", "", "create", 0),
+		hook("apply_complete", "web1", "build", "", "create", 2),
+	})
+	a := res.Hosts[0].Steps[0].Actions
+	if len(a) != 2 || a[0].Action != "delete" || a[0].Outcome != "ok" || a[1].Action != "create" || a[1].Outcome != "ok" || a[1].Elapsed != 2 {
+		t.Errorf("%+v", a)
+	}
+}
+
+// Two planned rows for one address: a result takes the first; the other
+// keeps no outcome.
+func TestGroupApplyTwoPlannedOneAddress(t *testing.T) {
+	res := Group([][]byte{
+		change("web1", "box", "build", "", "create"),
+		change("web1", "box", "build", "", "update"),
+		hook("apply_complete", "web1", "build", "", "create", 1),
+	})
+	a := res.Hosts[0].Steps[0].Actions
+	if len(a) != 2 || a[0].Outcome != "ok" || a[1].Outcome != "" || a[1].Action != "update" || a[1].Started {
+		t.Errorf("%+v", a)
+	}
+	// Started twice and killed: each start marks its own row.
+	res = Group([][]byte{
+		change("web1", "box", "build", "", "create"),
+		change("web1", "box", "build", "", "update"),
+		hook("apply_start", "web1", "build", "", "create", 0),
+		hook("apply_start", "web1", "build", "", "update", 0),
+	})
+	if a := res.Hosts[0].Steps[0].Actions; len(a) != 2 || !a[0].Started || !a[1].Started {
+		t.Errorf("started twice %+v", a)
+	}
+}
+
+// A hard kill ends the stream after apply_start: that step is Started with
+// no outcome, a step never started isn't, and a start with no planned
+// change still gives a row.
+func TestGroupApplyKilled(t *testing.T) {
+	res := Group([][]byte{
+		change("web1", "box", "build", "", "create"),
+		change("web1", "box", "deploy", "", "create"),
+		hook("apply_start", "web1", "build", "", "create", 0),
+		hook("apply_start", "web2", "build", "", "create", 0),
+	})
+	if len(res.Hosts) != 2 {
+		t.Fatalf("%+v", res.Hosts)
+	}
+	w1, w2 := res.Hosts[0].Steps, res.Hosts[1].Steps
+	if len(w1) != 2 || len(w1[0].Actions) != 1 || !w1[0].Actions[0].Started || w1[0].Actions[0].Outcome != "" || w1[1].Actions[0].Started {
+		t.Errorf("web1 %+v", w1)
+	}
+	if len(w2) != 1 || len(w2[0].Actions) != 1 || !w2[0].Actions[0].Started {
+		t.Errorf("web2 %+v", w2)
+	}
+	if got := res.StepResults(); len(got) != 0 {
+		t.Errorf("step results %+v", got)
+	}
 }
 
 func TestGroupApply(t *testing.T) {
