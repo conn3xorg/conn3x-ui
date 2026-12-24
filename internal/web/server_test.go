@@ -143,7 +143,14 @@ func TestMain(m *testing.M) {
 			line, _ := json.Marshal(map[string]string{"type": "conn3x_fake", "@message": fmt.Sprintf("file %s %s %s %s", path, fileMode, dirMode, key)})
 			fmt.Println(string(line))
 			fmt.Fprintln(os.Stderr, "token "+os.Getenv("API_TOKEN"))
-			fmt.Printf(`{"@level":"error","@message":"Error: bad token","type":"diagnostic","diagnostic":{"severity":"error","summary":"bad token %s","detail":""}}`+"\n", os.Getenv("API_TOKEN"))
+			// The token split by a colour code, which a mask must still find.
+			tok := os.Getenv("API_TOKEN")
+			split := tok[:4] + "\x1b[1m" + tok[4:]
+			fmt.Fprintln(os.Stderr, "split "+split)
+			line, _ = json.Marshal(map[string]string{"type": "conn3x_fake", "@message": "split " + split})
+			fmt.Println(string(line))
+			line, _ = json.Marshal(map[string]any{"@level": "error", "@message": "Error: bad token", "type": "diagnostic", "diagnostic": map[string]string{"severity": "error", "summary": "bad token " + split, "detail": ""}})
+			fmt.Println(string(line))
 			os.Exit(1)
 		}
 		if v, ok := os.LookupEnv("TF_VAR_app_version"); ok {
@@ -962,7 +969,8 @@ func TestCredentials(t *testing.T) {
 	// The run gets them, and its log, its stored lines and its error don't.
 	runPath, events := e.plan(t, project)
 	joined := strings.Join(events, "\n")
-	if strings.Contains(joined, "AAAAsecretline") || strings.Contains(joined, token) || !strings.Contains(joined, "token <hidden>") {
+	if strings.Contains(joined, "AAAAsecretline") || strings.Contains(joined, token) || !strings.Contains(joined, "token <hidden>") ||
+		!strings.Contains(joined, "stderr: split <hidden>") || !strings.Contains(joined, "\nsplit <hidden>") {
 		t.Errorf("events:\n%s", joined)
 	}
 	m := regexp.MustCompile(`file (\S+) (\S+) (\S+) <hidden>`).FindStringSubmatch(joined)
@@ -975,8 +983,11 @@ func TestCredentials(t *testing.T) {
 	rn, _ := e.st.Run(context.Background(), runID(t, runPath))
 	lines, _, _ := e.st.Events(context.Background(), rn.ID)
 	stored := string(slices.Concat(lines...))
-	if strings.Contains(stored, "AAAAsecret") || strings.Contains(stored, token) || strings.Contains(rn.Error, token) || !strings.Contains(rn.Error, "bad token <hidden>") {
+	if strings.Contains(stored, "AAAAsecret") || strings.Contains(stored, token) || strings.Contains(stored, token[4:]) || strings.Contains(rn.Error, token) || !strings.Contains(rn.Error, "bad token <hidden>") {
 		t.Errorf("stored lines or error hold a secret: %q", rn.Error)
+	}
+	if _, page := e.get(runPath); strings.Contains(page, token) || strings.Contains(page, token[4:]) || !strings.Contains(page, "split &lt;hidden&gt;") {
+		t.Errorf("run page shows a secret:\n%s", page)
 	}
 
 	e.post(project+"/credentials/API_TOKEN/delete", url.Values{"csrf": {e.csrf(project)}})
@@ -1131,7 +1142,7 @@ func TestOldRunOutputShownClean(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := e.st.FinishRun(ctx, runID, store.StatusFailed, ""); err != nil {
+	if _, err := e.st.FinishRun(ctx, runID, store.StatusFailed, "\x1b[31mconn3x exited 1: boom\x1b[0m"); err != nil {
 		t.Fatal(err)
 	}
 	runPath := "/runs/" + strconv.FormatInt(runID, 10)
@@ -1146,6 +1157,9 @@ func TestOldRunOutputShownClean(t *testing.T) {
 				t.Errorf("%s lacks %q:\n%s", name, want, body)
 			}
 		}
+	}
+	if !strings.Contains(page, `<p class="error">conn3x exited 1: boom</p>`) {
+		t.Errorf("page doesn't show the error plainly:\n%s", page)
 	}
 	// The stream is text the page appends as text; the page escapes it.
 	if strings.Contains(page, "<b>") || !strings.Contains(page, "stderr: &lt;b&gt;x&lt;/b&gt;") {

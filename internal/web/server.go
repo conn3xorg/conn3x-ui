@@ -91,7 +91,7 @@ type page struct {
 func New(st *store.Store, rn *run.Runner) *Server {
 	s := &Server{Store: st, Runner: rn, Log: log.Default(), pages: map[string]*template.Template{}, mux: http.NewServeMux()}
 	for _, name := range []string{"login", "projects", "project", "run", "runs", "users", "account", "audit", "forbidden", "hosts", "host"} {
-		s.pages[name] = template.Must(template.New("").Funcs(template.FuncMap{"lineText": lineText, "credEnv": run.CredentialEnv, "atLeast": store.RoleAtLeast, "planVars": strings.Fields, "roles": func() []string { return store.Roles }}).
+		s.pages[name] = template.Must(template.New("").Funcs(template.FuncMap{"lineText": lineText, "plain": run.StripANSI, "credEnv": run.CredentialEnv, "atLeast": store.RoleAtLeast, "planVars": strings.Fields, "roles": func() []string { return store.Roles }}).
 			ParseFS(files, "templates/layout.html", "templates/project_form.html", "templates/"+name+".html"))
 	}
 	s.mux.Handle("GET /static/", http.FileServerFS(files))

@@ -513,7 +513,7 @@ func (r *Runner) run(id int64, p store.Project, do func(ctx context.Context, env
 		status = store.StatusCancelled
 		r.note(id, "Cancelled")
 	} else if err != nil {
-		status, msg = store.StatusFailed, r.scrub(id, err.Error())
+		status, msg = store.StatusFailed, r.scrub(id, StripANSI(err.Error()))
 		r.note(id, "Error: "+msg)
 	}
 	finished := r.finish(id, status, msg)
@@ -1171,7 +1171,9 @@ func noteLine(msg string) []byte {
 }
 
 func (r *Runner) emit(id int64, line []byte) error {
-	line = []byte(r.scrub(id, string(line)))
+	// Escapes go before the masks, so a secret a colour code split is
+	// whole when they look for it.
+	line = []byte(r.scrub(id, string(stripLine(line))))
 	seq, err := r.Store.AppendEvent(context.Background(), id, line)
 	if err != nil {
 		r.Log.Printf("run %d: %v", id, err)

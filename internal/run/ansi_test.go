@@ -39,8 +39,14 @@ func TestStripANSI(t *testing.T) {
 		{"\x1b[31é", "é"},
 		{"\x1b[31\nb", "\nb"},
 		{"\x1b[1;\x1b[2mx", "x"},
-		{"\x1b]8;;http://x", "8;;http://x"},
-		{"\x1b]0;t\x1b[1mx", "x"},
+		{"\x1b]8;;http://x", "]8;;http://x"},
+		{"\x1b]0;t\x1b[1mx", "]0;tx"},
+		// A broken string keeps its text up to the next escape.
+		{"token is \x1bPassword=hunter2 and more \x1b[0m tail", "token is Password=hunter2 and more  tail"},
+		{"before \x1b]0;title never closed: step web1 FAILED \x1b[0m after", "before ]0;title never closed: step web1 FAILED  after"},
+		// A string past maxString is text; one within it goes.
+		{"\x1b]" + strings.Repeat("a", maxString) + "\x07after", "]" + strings.Repeat("a", maxString) + "\x07after"},
+		{"\x1b]" + strings.Repeat("a", maxString-1) + "\x07after", "after"},
 		{"\x1b\x01x", "\x01x"},
 		{"\x1b\xffx", "\xffx"},
 	} {
@@ -50,8 +56,31 @@ func TestStripANSI(t *testing.T) {
 	}
 }
 
-// Whatever the bytes, no ESC is left, nothing is added, and valid UTF-8
-// stays valid.
+// checkStrip fails unless StripANSI(in) holds no ESC, only drops bytes
+// from in, keeps valid UTF-8 valid, and leaves text without ESC alone.
+func checkStrip(t *testing.T, in string) {
+	t.Helper()
+	got := StripANSI(in)
+	j := 0
+	for i := 0; i < len(in) && j < len(got); i++ {
+		if in[i] == got[j] {
+			j++
+		}
+	}
+	if strings.IndexByte(got, 0x1b) >= 0 || j != len(got) || (utf8.ValidString(in) && !utf8.ValidString(got)) ||
+		(strings.IndexByte(in, 0x1b) < 0 && got != in) {
+		t.Fatalf("StripANSI(%q) = %q", in, got)
+	}
+}
+
+func FuzzStripANSI(f *testing.F) {
+	for _, s := range []string{"", "plain", "\x1b[31mred\x1b[0m", "\x1b]8;;https://e\x07link\x1b]8;;\x1b\\", "\x1bPq\x1b\\x", "token \x1bPassword=x \x1b[0m", "\x1b\x1b[\x1b]", "a\x1b", "\xff\x1b[\xfe", "é\x1b[1m☃"} {
+		f.Add(s)
+	}
+	f.Fuzz(checkStrip)
+}
+
+// Random input from the bytes that matter holds to checkStrip.
 func TestStripANSIAnyInput(t *testing.T) {
 	alphabet := []string{"\x1b", "[", "]", "\\", "\x07", "(", "P", "8", ";", "m", "a", " ", "é", "│", "\xff", "\x9b"}
 	rng := rand.New(rand.NewSource(1))
@@ -60,10 +89,19 @@ func TestStripANSIAnyInput(t *testing.T) {
 		for range rng.Intn(64) {
 			b.WriteString(alphabet[rng.Intn(len(alphabet))])
 		}
-		in := b.String()
-		got := StripANSI(in)
-		if strings.IndexByte(got, 0x1b) >= 0 || len(got) > len(in) || (utf8.ValidString(in) && !utf8.ValidString(got)) {
-			t.Fatalf("StripANSI(%q) = %q", in, got)
+		checkStrip(t, b.String())
+	}
+}
+
+func TestStripLine(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`{"@message":"plain","n":1}`, `{"@message":"plain","n":1}`},
+		{`{"@message":"sec\u001b[1mret","n":12345678901234567890,"d":{"x":["\u001B[0mok"]}}`, `{"@message":"secret","d":{"x":["ok"]},"n":12345678901234567890}`},
+		{`{"m":"\u001B[1mx"}`, `{"m":"x"}`},
+		{"\x1b[1mpanic\x1b[0m", "panic"},
+	} {
+		if got := string(stripLine([]byte(tc.in))); got != tc.want {
+			t.Errorf("stripLine(%s) = %s, want %s", tc.in, got, tc.want)
 		}
 	}
 }
