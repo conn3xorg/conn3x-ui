@@ -118,9 +118,14 @@ func (s *Store) CopyFrom(ctx context.Context, src *Store, readFile func(runID in
 	if !commit {
 		return counts, nil
 	}
-	// New rows carry on after the copied IDs.
+	// New rows carry on after the copied IDs, and after any SQLite gave
+	// out and freed (conn3xorg/conn3x-ui#118).
 	for _, t := range []string{"users", "projects", "event_rules", "runs", "audit", "step_results", "api_tokens"} {
-		if _, err := ptx.Tx.ExecContext(ctx, "SELECT setval(pg_get_serial_sequence('"+t+"', 'id'), COALESCE(MAX(id), 0) + 1, false) FROM "+t); err != nil {
+		var seq int64
+		if err := stx.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = ?", t).Scan(&seq); err != nil {
+			return nil, err
+		}
+		if _, err := ptx.Tx.ExecContext(ctx, "SELECT setval(pg_get_serial_sequence('"+t+"', 'id'), GREATEST(COALESCE(MAX(id), 0), $1) + 1, false) FROM "+t, seq); err != nil {
 			return nil, err
 		}
 	}

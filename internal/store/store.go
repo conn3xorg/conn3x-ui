@@ -304,6 +304,160 @@ var migrations = []string{
 	// 26: the unfinished runs, which the reaper looks through each minute
 	// (conn3xorg/conn3x#1981), without reading every run there has been.
 	`CREATE INDEX runs_unfinished ON runs(status) WHERE status IN ('queued', 'running');`,
+	// 27: never hand out an ID again (conn3xorg/conn3x-ui#118). Without
+	// AUTOINCREMENT, SQLite gives the highest live ID plus one, so deleting
+	// the newest project, run, user, event rule or API token freed its ID,
+	// and old links to it opened the next one made. SQLite can't add
+	// AUTOINCREMENT to a table, so each is rebuilt with the same columns,
+	// rows, IDs, indexes and triggers; migrate runs it with foreign keys
+	// off, so dropping the old table deletes nothing that points at it.
+	// The sequences start past the highest ID the rows or the audit log
+	// have seen, so freed user, project and audited run IDs stay retired.
+	// Event rule, API token and unaudited run IDs freed before this left
+	// no trace and can be handed out once more; from here on none are.
+	// An audit value of 2^53 or more isn't a real ID and would only use up the
+	// sequence, so it's skipped.
+	`CREATE TABLE new_users (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL UNIQUE,
+		password_hash TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		admin INTEGER NOT NULL DEFAULT 0,
+		disabled INTEGER NOT NULL DEFAULT 0,
+		oidc_issuer TEXT,
+		oidc_subject TEXT
+	);
+	INSERT INTO new_users SELECT * FROM users;
+	DROP TABLE users;
+	ALTER TABLE new_users RENAME TO users;
+	CREATE UNIQUE INDEX users_oidc ON users(oidc_issuer, oidc_subject);
+
+	CREATE TABLE new_projects (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL UNIQUE,
+		git_url TEXT NOT NULL,
+		git_ref TEXT NOT NULL,
+		path TEXT NOT NULL,
+		conn3x_path TEXT NOT NULL,
+		env TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		schedule TEXT NOT NULL DEFAULT '',
+		webhook_url TEXT NOT NULL DEFAULT '',
+		self_apply INTEGER NOT NULL DEFAULT 0,
+		schedule_mode TEXT NOT NULL DEFAULT 'report',
+		max_changes INTEGER NOT NULL DEFAULT 0,
+		splay_minutes INTEGER NOT NULL DEFAULT 0,
+		notify_email TEXT NOT NULL DEFAULT '',
+		schedule_runs_handlers INTEGER NOT NULL DEFAULT 0,
+		plan_vars TEXT NOT NULL DEFAULT ''
+	);
+	INSERT INTO new_projects SELECT * FROM projects;
+	DROP TABLE projects;
+	ALTER TABLE new_projects RENAME TO projects;
+
+	CREATE TABLE new_event_rules (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		secret BLOB NOT NULL,
+		alertname TEXT NOT NULL DEFAULT '',
+		labels TEXT NOT NULL DEFAULT '',
+		mode TEXT NOT NULL DEFAULT 'report',
+		debounce_minutes INTEGER NOT NULL DEFAULT 10,
+		last_started_at TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		limit_label TEXT NOT NULL DEFAULT '',
+		vars TEXT NOT NULL DEFAULT '',
+		payload TEXT NOT NULL DEFAULT 'alertmanager' CHECK (payload IN ('alertmanager', 'json')),
+		signature TEXT NOT NULL DEFAULT 'conn3x' CHECK (signature IN ('conn3x', 'github')),
+		UNIQUE (project_id, name)
+	);
+	INSERT INTO new_event_rules SELECT * FROM event_rules;
+	DROP TABLE event_rules;
+	ALTER TABLE new_event_rules RENAME TO event_rules;
+
+	CREATE TABLE new_runs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+		kind TEXT NOT NULL,
+		status TEXT NOT NULL,
+		commit_sha TEXT NOT NULL DEFAULT '',
+		conn3x_version TEXT NOT NULL DEFAULT '',
+		error TEXT NOT NULL DEFAULT '',
+		created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		created_at TEXT NOT NULL,
+		started_at TEXT,
+		finished_at TEXT,
+		plan_run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+		approved_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+		approved_at TEXT,
+		outcome TEXT NOT NULL DEFAULT '',
+		by_schedule INTEGER NOT NULL DEFAULT 0,
+		event_rule_id INTEGER REFERENCES event_rules(id) ON DELETE SET NULL,
+		event_rule_name TEXT NOT NULL DEFAULT '',
+		event_body TEXT NOT NULL DEFAULT '',
+		event_limit TEXT NOT NULL DEFAULT '',
+		event_env TEXT NOT NULL DEFAULT '',
+		instance TEXT NOT NULL DEFAULT '',
+		plan_limit TEXT NOT NULL DEFAULT ''
+	);
+	INSERT INTO new_runs SELECT * FROM runs;
+	DROP TABLE runs;
+	ALTER TABLE new_runs RENAME TO runs;
+	CREATE INDEX runs_project ON runs(project_id, id);
+	CREATE INDEX runs_plan ON runs(plan_run_id);
+	CREATE INDEX runs_counts ON runs(project_id, kind, status, started_at, finished_at);
+	CREATE INDEX runs_unfinished ON runs(status) WHERE status IN ('queued', 'running');
+	CREATE TRIGGER run_counts_insert AFTER INSERT ON runs BEGIN
+		INSERT INTO run_counts VALUES (NEW.project_id, NEW.kind, NEW.status, 1,
+			NEW.started_at IS NOT NULL AND NEW.finished_at IS NOT NULL,
+			COALESCE(unixepoch(NEW.finished_at) - unixepoch(NEW.started_at), 0))
+		ON CONFLICT DO UPDATE SET runs = runs + 1, timed = timed + excluded.timed, seconds = seconds + excluded.seconds;
+	END;
+	CREATE TRIGGER run_counts_delete AFTER DELETE ON runs BEGIN
+		UPDATE run_counts SET runs = runs - 1,
+			timed = timed - (OLD.started_at IS NOT NULL AND OLD.finished_at IS NOT NULL),
+			seconds = seconds - COALESCE(unixepoch(OLD.finished_at) - unixepoch(OLD.started_at), 0)
+		WHERE project_id = OLD.project_id AND kind = OLD.kind AND status = OLD.status;
+	END;
+	CREATE TRIGGER run_counts_update AFTER UPDATE OF project_id, kind, status, started_at, finished_at ON runs BEGIN
+		UPDATE run_counts SET runs = runs - 1,
+			timed = timed - (OLD.started_at IS NOT NULL AND OLD.finished_at IS NOT NULL),
+			seconds = seconds - COALESCE(unixepoch(OLD.finished_at) - unixepoch(OLD.started_at), 0)
+		WHERE project_id = OLD.project_id AND kind = OLD.kind AND status = OLD.status;
+		INSERT INTO run_counts VALUES (NEW.project_id, NEW.kind, NEW.status, 1,
+			NEW.started_at IS NOT NULL AND NEW.finished_at IS NOT NULL,
+			COALESCE(unixepoch(NEW.finished_at) - unixepoch(NEW.started_at), 0))
+		ON CONFLICT DO UPDATE SET runs = runs + 1, timed = timed + excluded.timed, seconds = seconds + excluded.seconds;
+	END;
+
+	CREATE TABLE new_api_tokens (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		hash TEXT NOT NULL UNIQUE,
+		created_at TEXT NOT NULL,
+		expires_at TEXT NOT NULL,
+		last_used_at TEXT NOT NULL DEFAULT '',
+		scope TEXT NOT NULL DEFAULT 'read' CHECK (scope IN ('read', 'run')),
+		project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+		UNIQUE (user_id, name)
+	);
+	INSERT INTO new_api_tokens SELECT * FROM api_tokens;
+	DROP TABLE api_tokens;
+	ALTER TABLE new_api_tokens RENAME TO api_tokens;
+
+	DELETE FROM sqlite_sequence;
+	INSERT INTO sqlite_sequence (name, seq) VALUES
+		('users', max(COALESCE((SELECT MAX(id) FROM users), 0), COALESCE((SELECT MAX(user_id) FROM audit WHERE user_id < 9007199254740992), 0))),
+		('projects', max(COALESCE((SELECT MAX(id) FROM projects), 0), COALESCE((SELECT MAX(project_id) FROM audit WHERE project_id < 9007199254740992), 0))),
+		('event_rules', COALESCE((SELECT MAX(id) FROM event_rules), 0)),
+		('runs', max(COALESCE((SELECT MAX(id) FROM runs), 0), COALESCE((SELECT MAX(n) FROM (
+			SELECT CAST(substr(detail, 5) AS INTEGER) AS n FROM audit WHERE action IN ('plan', 'apply', 'drift check', 'cancel', 'stop now') AND detail LIKE 'run %'
+			UNION ALL SELECT CAST(substr(detail, 13) AS INTEGER) FROM audit WHERE action = 'event run' AND detail LIKE 'drift check %'
+		) WHERE n < 9007199254740992), 0))),
+		('api_tokens', COALESCE((SELECT MAX(id) FROM api_tokens), 0));`,
 }
 
 // lostInstance is the instance of runs left unfinished before runs had
@@ -339,36 +493,120 @@ func Open(path string) (*Store, error) {
 	// write from ever seeing SQLITE_BUSY from our own reads.
 	sqlDB.SetMaxOpenConns(1)
 	s := &Store{db: &db{DB: sqlDB}, instance: Token(8)}
-	if err := s.migrate(); err != nil {
-		sqlDB.Close()
-		return nil, err
+	if err := s.migrate(path); err != nil {
+		return nil, errors.Join(err, sqlDB.Close())
 	}
 	return s, nil
 }
 
-func (s *Store) migrate() error {
+func (s *Store) migrate(path string) (err error) {
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, conn.Close()) }()
 	var version int
-	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+	if err := conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version >= len(migrations) {
+		return nil
+	}
+	// Foreign keys off, as a migration that rebuilds a table drops it, and
+	// with them on that deletes every row pointing at it. The pragma does
+	// nothing inside a transaction, so it's set on the connection, and
+	// foreign_key_check stands in for it before each commit. On error Open
+	// closes the database, so the connection never goes back without it.
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
 		return err
 	}
 	for i := version; i < len(migrations); i++ {
-		tx, err := s.db.Begin()
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(migrations[i]); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("migration %d: %w", i+1, err)
-		}
-		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
+		if err := migrateOne(ctx, conn, i, path); err != nil {
 			return err
 		}
 	}
-	return nil
+	_, err = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+	return err
+}
+
+// migrateOne runs migration i+1 in a transaction, and rolls it back if it
+// fails or leaves a row pointing at one that isn't there.
+func migrateOne(ctx context.Context, conn *sql.Conn, i int, path string) (err error) {
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tx.Rollback())
+		}
+	}()
+	if _, err := tx.Exec(migrations[i]); err != nil {
+		return fmt.Errorf("migration %d: %w", i+1, err)
+	}
+	if err := danglingRow(tx, i, path); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", i+1)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// danglingRow is nil unless foreign_key_check finds a row pointing at one
+// that isn't there after migration i+1, and then says how to remove it:
+// by rowid, or for a table without one, by the foreign key.
+func danglingRow(tx *sql.Tx, i int, path string) error {
+	rows, err := tx.Query("PRAGMA foreign_key_check")
+	if err != nil {
+		return err
+	}
+	var table, parent string
+	var rowid any
+	var fk int
+	for rows.Next() {
+		var t, p string
+		var r any
+		var f int
+		if err := rows.Scan(&t, &r, &p, &f); err != nil {
+			return errors.Join(err, rows.Close())
+		}
+		if table == "" || rowid == nil && r != nil {
+			table, rowid, parent, fk = t, r, p, f
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil || table == "" {
+		return err
+	}
+	var from, to, onDelete string
+	var notNull bool
+	if err := tx.QueryRow(`SELECT k."from", k."to", k.on_delete, c."notnull" FROM pragma_foreign_key_list(?) k JOIN pragma_table_info(?) c ON c.name = k."from" WHERE k.id = ?`, table, table, fk).Scan(&from, &to, &onDelete, &notNull); err != nil {
+		return err
+	}
+	where := fmt.Sprintf("rowid = %v", rowid)
+	if rowid == nil {
+		where = fmt.Sprintf("%s NOT IN (SELECT %s FROM %s)", from, to, parent)
+	}
+	fix := danglingFix(table, from, where, onDelete, notNull)
+	file := "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
+	return fmt.Errorf("migration %d: a %s row (%s) has a %s that points at a %s row that isn't there, so nothing changed and the store is still at version %d. "+
+		"Stop the UI, back up %s first, then run, with sqlite3 3.38 or later (the run_counts triggers use unixepoch()): sqlite3 %s '%s' and start the UI again. "+
+		"sqlite3 %s 'PRAGMA foreign_key_check;' lists any others",
+		i+1, table, where, from, parent, i, path, file, fix, file)
+}
+
+// danglingFix is the SQL that removes a dangling reference from table's
+// column from, in the rows where matches. Only a reference deleting its
+// parent would have set to NULL is cleared, keeping the row: a run whose
+// user is gone is still a run. Anything else fails closed and deletes the
+// row, foreign keys on so its children go too, since NULL may mean more
+// than "none": an API token's NULL project is every project.
+func danglingFix(table, from, where, onDelete string, notNull bool) string {
+	if onDelete == "SET NULL" && !notNull {
+		return fmt.Sprintf("UPDATE %s SET %s = NULL WHERE %s;", table, from, where)
+	}
+	return fmt.Sprintf("PRAGMA foreign_keys = ON; DELETE FROM %s WHERE %s;", table, where)
 }
 
 // Close closes the database.
