@@ -125,6 +125,25 @@ func TestCookiesOverTLS(t *testing.T) {
 	}
 }
 
+// Sign-out deletes the session cookie with Max-Age=0, not just empties it.
+func TestSignOutExpiresCookie(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	resp := e.post("/logout", url.Values{"csrf": {e.csrf("/")}})
+	var found bool
+	for _, h := range resp.Header.Values("Set-Cookie") {
+		if strings.HasPrefix(h, "session=;") {
+			found = true
+			if !strings.Contains(h, "Max-Age=0") {
+				t.Errorf("sign-out cookie doesn't expire: %s", h)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("sign-out set no session cookie: %v", resp.Header.Values("Set-Cookie"))
+	}
+}
+
 // A bare-named cookie over TLS is ignored, not migrated: anyone on a
 // sibling subdomain or the plain-http path could have planted it.
 func TestBareCookieIgnoredOverTLS(t *testing.T) {
@@ -183,6 +202,14 @@ func TestCookiesBehindTLSProxy(t *testing.T) {
 	l := logCookies(e.client)
 	e.csrf("/login")
 	l.checkHost(t)
+	// An http -public-url keeps the bare names.
+	g := setup(t)
+	g.runner.PublicURL = "http://conn3x.example.com"
+	k := logCookies(g.client)
+	g.csrf("/login")
+	if n := k.names(); !n["csrf"] || n["__Host-csrf"] {
+		t.Errorf("http -public-url changed the cookie name: %v", n)
+	}
 	// Forwarded headers decide nothing.
 	f := setup(t)
 	m := logCookies(f.client)

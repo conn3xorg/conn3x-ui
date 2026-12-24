@@ -281,10 +281,14 @@ func (s *Server) setCookie(w http.ResponseWriter, r *http.Request, name, value s
 	}
 	ip := net.ParseIP(host)
 	local := host == "localhost" || (ip != nil && ip.IsLoopback())
+	maxAge := int(ttl / time.Second)
+	if ttl < 0 {
+		maxAge = -1 // Go sends Max-Age=0 for this, which deletes the cookie
+	}
 	// Lax, not Strict: the OIDC and GitHub callbacks arrive by a
 	// cross-site redirect and need their state cookie.
 	http.SetCookie(w, &http.Cookie{Name: s.cookieName(r, name), Value: value, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, Secure: s.overTLS(r) || !local, MaxAge: int(ttl / time.Second)})
+		SameSite: http.SameSiteLaxMode, Secure: s.overTLS(r) || !local, MaxAge: maxAge})
 }
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, status int, data any, errMsg string) {
