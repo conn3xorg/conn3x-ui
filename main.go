@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/conn3xorg/conn3x-ui/internal/mail"
@@ -550,7 +551,8 @@ func serve(listen, data, dsn string, keySrc keySource, publicURL string, oc oidc
 			return err
 		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// SIGTERM is what docker stop, Kubernetes and systemd send.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	saved, err := st.CheckKey(ctx)
 	if err != nil {
