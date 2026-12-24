@@ -76,7 +76,7 @@ func (s *Server) githubStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := store.Token(16)
-	setCookie(w, r, "github", seal(s.GitHub.key, state), flowTTL)
+	s.setCookie(w, r, "github", seal(s.GitHub.key, state), flowTTL)
 	http.Redirect(w, r, s.GitHub.oauth.AuthCodeURL(state), http.StatusFound)
 }
 
@@ -88,7 +88,7 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g, q := s.GitHub, r.URL.Query()
-	setCookie(w, r, "github", "", -1)
+	s.setCookie(w, r, "github", "", -1)
 	u, err := s.githubUser(r, g, q.Get("code"), q.Get("state"), q.Get("error"))
 	if err != nil {
 		s.audit(r.Context(), u, store.Project{}, "sign-in failed", "GitHub: "+err.Error())
@@ -101,14 +101,14 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(r.Context(), u, store.Project{}, "sign-in", "GitHub, "+g.URL)
-	setCookie(w, r, "session", tok, sessionTTL)
+	s.setCookie(w, r, "session", tok, sessionTTL)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 // githubUser runs the callback's checks and returns the user to sign in,
 // as oidcUser does.
 func (s *Server) githubUser(r *http.Request, g *GitHub, code, state, providerErr string) (store.User, error) {
-	flow := unseal(g.key, cookie(r, "github"), 1)
+	flow := unseal(g.key, s.cookie(r, "github"), 1)
 	switch {
 	case providerErr != "":
 		if !oauthError.MatchString(providerErr) {

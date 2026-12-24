@@ -211,6 +211,10 @@ Put two or more instances behind a load balancer, each with its own `-data`, the
 
 Listening on anything other than localhost? Put TLS in front. The session cookie is marked Secure off localhost, so plain http to another machine won't sign you in.
 
+Behind that TLS proxy, start the UI with an `https://` `-public-url` too. Over TLS, the UI's cookies (`__Host-session`, `__Host-csrf`, and `__Host-oidc` or `__Host-github` during single sign-on) carry the `__Host-` prefix, so a page on a sibling subdomain, or anything on a plain-http path to the host, can't plant one. The UI knows it's on TLS when the connection itself is TLS or `-public-url` is `https://`. It never trusts `X-Forwarded-Proto`, which any client can send. On plain http to localhost the cookies keep their bare names, since browsers refuse a `__Host-` cookie that isn't Secure. With an `https://` `-public-url`, though, the cookies are Secure `__Host-` ones on every address, so browsing the UI at plain `http://localhost` (through an SSH tunnel, say) can leave some browsers not storing them: use the https URL instead.
+
+**Upgrading to the release with `__Host-` cookies**: over TLS, the UI reads only the prefixed names and ignores a bare `session` or `csrf` cookie, so everyone signs in once more after the upgrade. Reading the old cookie and reissuing it under the new name would let a planted one through, and blocking that is why the prefix is there.
+
 ## A project
 
 - **Git URL**: `https://`, `ssh://` or `git@host:repo`. The UI's host clones it for every run, shallowly, so it needs access without a prompt: a deploy key in `~/.ssh`, or one in the project's [credentials](#credentials). Don't put a token in the URL: it's stored as plain text, like the environment variables below.
