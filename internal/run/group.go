@@ -151,7 +151,18 @@ func Group(lines [][]byte) Result {
 			h.Steps = append(h.Steps, Step{Name: step})
 			steps[host][step] = i
 		}
-		h.Steps[i].Actions = append(h.Steps[i].Actions, a)
+		acts := h.Steps[i].Actions
+		if a.Outcome != "" {
+			// An apply streams the planned change before its result: the
+			// result takes the planned row's place (conn3x-ui#113).
+			for j := range acts {
+				if acts[j].Outcome == "" && acts[j].Addr == a.Addr {
+					acts[j] = a
+					return
+				}
+			}
+		}
+		h.Steps[i].Actions = append(acts, a)
 	}
 	for _, line := range lines {
 		var ev conn3xexec.Event

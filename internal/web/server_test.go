@@ -186,6 +186,12 @@ func TestMain(m *testing.M) {
 		// The checkout's marker says which commit the apply really ran on.
 		marker, _ := os.ReadFile("marker.txt")
 		fmt.Fprintf(out, `{"@level":"info","@message":"marker %s","type":"conn3x_fake"}`+"\n", strings.TrimSpace(string(marker)))
+		// Like conn3x, the apply streams the saved plan's changes first;
+		// web1's cleanup is never reached.
+		fmt.Fprintln(out, changeLine("web2", "build", "create"))
+		fmt.Fprintln(out, changeLine("web1", "build", "update"))
+		fmt.Fprintln(out, changeLine("web1", "deploy", "create"))
+		fmt.Fprintln(out, changeLine("web1", "cleanup", "create"))
 		fmt.Fprintln(out, hookLine("apply_start", "web2", "build", "create", 0))
 		fmt.Fprintln(out, hookLine("apply_complete", "web2", "build", "create", 1.5))
 		fmt.Fprintln(out, hookLine("apply_complete", "web1", "build", "update", 0.5))
@@ -672,6 +678,16 @@ func TestApplyFromBrowser(t *testing.T) {
 	}
 	if strings.Contains(body, "/apply\"") || strings.Contains(body, "No changes") {
 		t.Errorf("apply page offers Apply or says no changes:\n%s", body)
+	}
+	// One row per step, the result's; the step never reached says so (conn3x-ui#113).
+	for step, n := range map[string]int{"box.build": 2, "box.deploy": 1, "box.cleanup": 1} {
+		if got := strings.Count(body, `<td class="act">`+step+`</td>`); got != n {
+			t.Errorf("apply page has %d %s rows, want %d:\n%s", got, step, n, body)
+		}
+	}
+	if !strings.Contains(body, `<td class="act">box.cleanup</td><td class="act">create</td>
+        <td><small>not reached</small></td>`) {
+		t.Errorf("apply page doesn't mark the unreached step:\n%s", body)
 	}
 
 	resp, report := e.get(applyPath + "/report")

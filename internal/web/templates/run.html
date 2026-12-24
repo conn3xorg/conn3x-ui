@@ -65,7 +65,7 @@
     <table>
       {{range .Steps}}{{$step := .Name}}{{range .Actions}}
       <tr><td class="act">{{$step}}{{if .Item}}[{{.Item}}]{{end}}</td><td class="act">{{.Action}}</td>
-        <td>{{if .Outcome}}<span class="{{if eq .Outcome "ok"}}succeeded{{else}}failed{{end}}">{{.Outcome}}</span> <small>{{printf "%.1f" .Elapsed}}s</small>{{else}}<small>{{.Reason}}</small>{{end}}</td></tr>
+        <td>{{if .Outcome}}<span class="{{if eq .Outcome "ok"}}succeeded{{else}}failed{{end}}">{{.Outcome}}</span> <small>{{printf "%.1f" .Elapsed}}s</small>{{else if eq $.Data.Run.Kind "apply"}}<small>not reached</small>{{else}}<small>{{.Reason}}</small>{{end}}</td></tr>
       {{end}}{{end}}
     </table>
     {{end}}

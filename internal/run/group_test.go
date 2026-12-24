@@ -11,7 +11,7 @@ import (
 )
 
 func change(host, circuit, step, item, action string) []byte {
-	addr := fmt.Sprintf(`conn3x_command.%s__%s[\"%s\"]`, circuit, step, host)
+	addr := fmt.Sprintf(`conn3x_command.%s__%s[\"%s\"]`, circuit, step, key(host, item))
 	conn3x := fmt.Sprintf(`,"conn3x":{"circuit":%q,"step":%q,"host":%q,"item":%q}`, circuit, step, host, item)
 	if host == "" {
 		addr, conn3x = "digitalocean_droplet.web", ""
@@ -53,8 +53,48 @@ func TestGroup(t *testing.T) {
 	}
 }
 
+// key is the instance key: the host, and the item for a step with for_each.
+func key(host, item string) string {
+	if item != "" {
+		return host + "/" + item
+	}
+	return host
+}
+
 func hook(typ, host, step, item, action string, elapsed float64) []byte {
-	return []byte(fmt.Sprintf(`{"type":%q,"hook":{"resource":{"addr":"conn3x_command.box__%s","conn3x":{"circuit":"box","step":%q,"host":%q,"item":%q}},"action":%q,"elapsed_seconds":%g}}`, typ, step, step, host, item, action, elapsed))
+	return []byte(fmt.Sprintf(`{"type":%q,"hook":{"resource":{"addr":"conn3x_command.box__%s[\"%s\"]","conn3x":{"circuit":"box","step":%q,"host":%q,"item":%q}},"action":%q,"elapsed_seconds":%g}}`, typ, step, key(host, item), step, host, item, action, elapsed))
+}
+
+// An apply streams each planned change, then its result: one row per
+// step, the result's, and a planned change with no result stays, with no
+// outcome, so the page can mark it not reached (conn3x-ui#113).
+func TestGroupApplyPlannedThenResult(t *testing.T) {
+	res := Group([][]byte{
+		change("web1", "box", "build", "", "create"),
+		change("web1", "box", "deploy", "a", "create"),
+		change("web1", "box", "deploy", "b", "create"),
+		change("web1", "box", "cleanup", "", "create"),
+		hook("apply_start", "web1", "build", "", "create", 0),
+		hook("apply_complete", "web1", "build", "", "create", 5),
+		hook("apply_complete", "web1", "deploy", "b", "create", 1),
+		hook("apply_errored", "web1", "deploy", "a", "create", 2),
+	})
+	if len(res.Hosts) != 1 || len(res.Hosts[0].Steps) != 3 {
+		t.Fatalf("%+v", res.Hosts)
+	}
+	build, deploy, cleanup := res.Hosts[0].Steps[0].Actions, res.Hosts[0].Steps[1].Actions, res.Hosts[0].Steps[2].Actions
+	if len(build) != 1 || build[0].Outcome != "ok" || build[0].Elapsed != 5 {
+		t.Errorf("build %+v", build)
+	}
+	if len(deploy) != 2 || deploy[0].Item != "a" || deploy[0].Outcome != "failed" || deploy[1].Item != "b" || deploy[1].Outcome != "ok" {
+		t.Errorf("deploy %+v", deploy)
+	}
+	if len(cleanup) != 1 || cleanup[0].Outcome != "" {
+		t.Errorf("cleanup %+v", cleanup)
+	}
+	if got := res.StepResults(); len(got) != 3 {
+		t.Errorf("step results %+v", got)
+	}
 }
 
 func TestGroupApply(t *testing.T) {
