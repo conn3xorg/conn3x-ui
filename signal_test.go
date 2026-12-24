@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/cgi"
@@ -31,6 +32,16 @@ func TestMain(m *testing.M) {
 		fakeConn3x()
 	}
 	if os.Getenv("CONN3X_UI_SERVE") != "" {
+		// The test holds stdin open; EOF means it died, so shut down as on
+		// Ctrl-C, which stops the fake conn3x too, and don't outlive it.
+		go func() {
+			io.Copy(io.Discard, os.Stdin)
+			if p, err := os.FindProcess(os.Getpid()); err == nil {
+				p.Signal(os.Interrupt)
+			}
+			time.Sleep(45 * time.Second)
+			os.Exit(3)
+		}()
 		main()
 		os.Exit(0)
 	}
@@ -84,6 +95,8 @@ func TestServeStopsRunsOnSignal(t *testing.T) {
 		t.Fatal(err)
 	}
 	gitURL := testGitRepo(t)
+	// The child must not see this: it would migrate and lease that database.
+	t.Setenv(databaseEnv, "postgres://conn3x@db.invalid/nope")
 	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 		t.Run(sig.String(), func(t *testing.T) {
 			data, fakeDir := t.TempDir(), t.TempDir()
@@ -116,8 +129,13 @@ func TestServeStopsRunsOnSignal(t *testing.T) {
 			}
 			addr := l.Addr().String()
 			l.Close()
-			ui := exec.Command(exe, "serve", "-listen", addr, "-data", data, "-sandbox", "off")
-			ui.Env = append(os.Environ(), "CONN3X_UI_SERVE=1", keyEnv+"=")
+			ui := exec.CommandContext(t.Context(), exe, "serve", "-listen", addr, "-data", data, "-sandbox", "off")
+			home := t.TempDir()
+			// Nothing from the developer's environment: no CONN3X_UI_DATABASE, key or PG* settings.
+			ui.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "TMPDIR=" + home, "CONN3X_UI_SERVE=1"}
+			if _, err := ui.StdinPipe(); err != nil { // closed by Wait, or by the OS if this test dies
+				t.Fatal(err)
+			}
 			logFile, err := os.Create(filepath.Join(t.TempDir(), "ui.log"))
 			if err != nil {
 				t.Fatal(err)

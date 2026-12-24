@@ -38,7 +38,7 @@ docker run -d --name conn3x-ui --stop-timeout 60 -v ui-data:/data -p 127.0.0.1:8
 docker logs conn3x-ui   # the admin password
 ```
 
-`-listen 0.0.0.0:8080` is inside the container; `-p 127.0.0.1:8080:8080` keeps it on your machine. Publish it wider only with TLS in front, as [below](#run-it). The image runs as UID 65532, so a named volume just works; a host directory for `/data` must be writable by that UID. Add the key with `-e CONN3X_UI_KEY` or a mounted `-key-file`. `--stop-timeout 60` is there because `docker stop` waits only 10 seconds before it kills the UI, and stopping cleanly can take about 30, as [below](#what-an-apply-does); in Compose, it's `stop_grace_period: 60s`.
+`-listen 0.0.0.0:8080` is inside the container; `-p 127.0.0.1:8080:8080` keeps it on your machine. Publish it wider only with TLS in front, as [below](#run-it). The image runs as UID 65532, so a named volume just works; a host directory for `/data` must be writable by that UID. Add the key with `-e CONN3X_UI_KEY` or a mounted `-key-file`. `--stop-timeout 60` is there because `docker stop` waits only 10 seconds before it kills the UI, and stopping cleanly can take about 30, as [below](#what-an-apply-does); in Compose, it's `stop_grace_period: 60s`. On Kubernetes, set `terminationGracePeriodSeconds: 60`: the default of 30 seconds is just under what the UI needs.
 
 The image carries the `conn3x` that was current when it was built. Want a project on a different one? Mount that binary into the container and give the project its path.
 
