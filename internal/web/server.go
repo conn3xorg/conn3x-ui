@@ -439,7 +439,7 @@ func (s *Server) projects(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	s.render(w, r, "projects", http.StatusOK, map[string]any{"Projects": ps, "Form": store.Project{GitRef: "main", Path: ".", Conn3xPath: "conn3x"}}, "")
+	s.render(w, r, "projects", http.StatusOK, map[string]any{"Projects": ps, "Form": store.Project{Conn3xPath: "conn3x"}}, "")
 }
 
 var envKey = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
