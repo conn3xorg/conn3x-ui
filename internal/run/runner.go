@@ -1264,11 +1264,19 @@ func ValidateGitRef(ref string) error {
 }
 
 // ValidateRepoPath accepts a clean, relative, slash-separated path that
-// stays inside the repository; "." is the repository itself.
+// stays inside the repository and out of its .git; "." is the repository
+// itself.
 func ValidateRepoPath(p string) error {
 	switch {
 	case p != path.Clean(p), path.IsAbs(p), p == "..", strings.HasPrefix(p, "../"), strings.ContainsAny(p, "\\\x7f"):
 		return errors.New("the path must be inside the repository, like circuits/web")
+	}
+	// A run writes its plan file into the path, so .git would let it reach
+	// the clone's hooks and config; case-insensitive for macOS and Windows.
+	for _, part := range strings.Split(p, "/") {
+		if strings.EqualFold(part, ".git") {
+			return errors.New("the path can't be in the repository's .git directory")
+		}
 	}
 	for _, c := range p {
 		if c < 0x20 {

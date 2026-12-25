@@ -5,9 +5,13 @@ package run
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/conn3xorg/conn3x-ui/internal/store"
 )
 
 func change(host, circuit, step, item, action string) []byte {
@@ -222,8 +226,9 @@ func TestValidateGitRef(t *testing.T) {
 }
 
 func TestValidateRepoPath(t *testing.T) {
-	ok := []string{".", "circuits", "circuits/web", "a..b", "..hidden", "é"}
-	bad := []string{"", "/etc", "..", "../x", "a/../../x", "a/", "./a", "a//b", `a\b`, "a\tb", "a\x00b", "a\x7fb"}
+	ok := []string{".", "circuits", "circuits/web", "a..b", "..hidden", "é", ".github", "a/.gitignore", "git", "a.git"}
+	bad := []string{"", "/etc", "..", "../x", "a/../../x", "a/", "./a", "a//b", `a\b`, "a\tb", "a\x00b", "a\x7fb",
+		".git", "a/.git", ".GIT/hooks", "a/.Git/b"}
 	for _, p := range ok {
 		if err := ValidateRepoPath(p); err != nil {
 			t.Errorf("%q: %v", p, err)
@@ -233,6 +238,16 @@ func TestValidateRepoPath(t *testing.T) {
 		if ValidateRepoPath(p) == nil {
 			t.Errorf("%q accepted", p)
 		}
+	}
+}
+
+// checkout re-checks a saved project's path before it runs git, since a
+// project saved before the form checked it may leave the repository.
+func TestCheckoutRefusesSavedPath(t *testing.T) {
+	r := &Runner{Git: filepath.Join(t.TempDir(), "git-must-not-run")}
+	_, _, _, err := r.checkout(context.Background(), 1, store.Project{GitURL: "https://example.com/r.git", GitRef: "main", Path: "../x"}, "", nil)
+	if want := ValidateRepoPath("../x"); err == nil || want == nil || err.Error() != want.Error() {
+		t.Errorf("checkout: %v, want %v", err, want)
 	}
 }
 
