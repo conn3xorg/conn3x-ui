@@ -1767,6 +1767,35 @@ func TestLoginCSRFRefused(t *testing.T) {
 
 // An old link to a deleted project is a 404, not the next project made
 // (conn3xorg/conn3x-ui#118).
+// The new-project form shows main and . as placeholders, not values, so
+// typing a branch doesn't append to them; left blank, the server still
+// falls back to main and ., and the edit form shows the saved values.
+func TestProjectFormPlaceholders(t *testing.T) {
+	e := setup(t)
+	exe, _ := os.Executable()
+	e.login(t)
+	_, body := e.get("/")
+	for _, want := range []string{`<input id="git_ref" name="git_ref" value="" placeholder="main">`, `<input id="path" name="path" value="" placeholder=".">`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("new-project form lacks %q", want)
+		}
+	}
+	resp := e.post("/projects", url.Values{"csrf": {e.csrf("/")}, "name": {"blank"}, "git_url": {"https://example.com/r.git"}, "git_ref": {""}, "path": {""}, "conn3x_path": {exe}})
+	if resp.StatusCode != 303 {
+		t.Fatalf("create: %d", resp.StatusCode)
+	}
+	_, body = e.get(resp.Header.Get("Location"))
+	for _, want := range []string{`<input id="git_ref" name="git_ref" value="main" placeholder="main">`, `<input id="path" name="path" value="." placeholder=".">`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("blank project's edit form lacks %q", want)
+		}
+	}
+	_, body = e.get(e.createProject(t, "saved", "https://example.com/r.git", "circuits", exe, ""))
+	if want := `<input id="path" name="path" value="circuits" placeholder=".">`; !strings.Contains(body, want) {
+		t.Errorf("edit form lacks %q", want)
+	}
+}
+
 func TestDeletedProjectLink(t *testing.T) {
 	e := setup(t)
 	exe, _ := os.Executable()
