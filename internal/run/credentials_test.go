@@ -133,3 +133,22 @@ func TestWriteCredentialsRefusesReservedNames(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestHiderLinePadding(t *testing.T) {
+	// Each line of the secret carries its own spaces and tabs, and each is
+	// printed with different padding, so only a trimmed mask catches it.
+	v := "  alpha-part\t\n\tbravo-part  \n \t charlie-part"
+	h := hider([]store.Secret{{Name: "k", Value: []byte(v)}})
+	for _, in := range []string{
+		v,
+		"alpha-part\n",
+		"key: alpha-part bravo-part\n",
+		"\t\t bravo-part\t\n",
+		"x charlie-part y\n",
+		"charlie-part",
+	} {
+		if out := h.Replace(in); strings.Contains(out, "-part") || !strings.Contains(out, "<hidden>") {
+			t.Errorf("%q became %q", in, out)
+		}
+	}
+}
