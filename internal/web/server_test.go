@@ -205,8 +205,8 @@ func TestMain(m *testing.M) {
 			os.Exit(137)
 		}
 		fmt.Fprintln(out, hookLine("apply_start", "web2", "build", "create", 0))
-		fmt.Fprintln(out, hookLine("apply_complete", "web2", "build", "create", 1.5))
-		fmt.Fprintln(out, hookLine("apply_complete", "web1", "build", "update", 0.5))
+		fmt.Fprintln(out, hookLine("apply_complete", "web2", "build", "create", 5))
+		fmt.Fprintln(out, hookLine("apply_complete", "web1", "build", "update", 0))
 		fmt.Fprintln(out, hookLine("apply_errored", "web1", "deploy", "create", 2))
 		fmt.Fprintln(out, `{"type":"change_summary","@message":"Apply complete! Resources: 1 added, 1 changed, 0 destroyed.","changes":{"add":1,"change":1,"remove":0,"operation":"apply"}}`)
 		if report != "" {
@@ -684,7 +684,7 @@ func TestApplyFromBrowser(t *testing.T) {
 	_, body := e.get(applyPath)
 	for _, want := range []string{"<h1>Apply 2", `class="status succeeded"`, "started by admin", `<a href="/runs/1">plan 1</a>`, "approved by admin",
 		`<h3>web1 <span class="failed">failed</span></h3>`, `<h3>web2 <span class="succeeded">ok</span></h3>`, `href="/runs/2/report"`,
-		`<span class="succeeded">ok</span> <small>1.5s</small>`, `<span class="failed">failed</span> <small>2.0s</small>`, "<strong>Apply:</strong> 1 added, 1 changed, 0 destroyed."} {
+		`<span class="succeeded">ok</span> <small>5s</small>`, `<span class="succeeded">ok</span> <small>&lt;1s</small>`, `<span class="failed">failed</span> <small>2s</small>`, "<strong>Apply:</strong> 1 added, 1 changed, 0 destroyed."} {
 		if !strings.Contains(body, want) {
 			t.Errorf("apply page lacks %q", want)
 		}
