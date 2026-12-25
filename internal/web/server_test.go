@@ -1796,6 +1796,46 @@ func TestProjectFormPlaceholders(t *testing.T) {
 	}
 }
 
+// A branch git couldn't have, or a path out of the repository, is refused
+// on the form; one saved before the checks shows on the project's page,
+// and a plan stops before it clones.
+func TestProjectRefAndPathChecked(t *testing.T) {
+	e := setup(t)
+	exe, _ := os.Executable()
+	e.login(t)
+	form := func(csrfPath, ref, dir string) url.Values {
+		return url.Values{"csrf": {e.csrf(csrfPath)}, "name": {"web"}, "git_url": {"https://example.com/r.git"}, "git_ref": {ref}, "path": {dir}, "conn3x_path": {exe}}
+	}
+	for _, c := range []struct{ ref, dir, want string }{
+		{"a..b", "", "a branch or tag name git accepts"},
+		{"feature/x.lock", "", "a branch or tag name git accepts"},
+		{"", "../x", "must be inside the repository"},
+		{"", "/etc", "must be inside the repository"},
+	} {
+		resp, body := e.postBody("/projects", form("/", c.ref, c.dir))
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, c.want) {
+			t.Errorf("create with ref %q path %q: %d, want %q", c.ref, c.dir, resp.StatusCode, c.want)
+		}
+	}
+	project := e.createProject(t, "web", "https://example.com/r.git", ".", exe, "")
+	if resp, body := e.postBody(project, form(project, "a@{1}", ".")); resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "a branch or tag name git accepts") {
+		t.Errorf("edit with a bad ref: %d", resp.StatusCode)
+	}
+
+	id, err := e.st.CreateProject(context.Background(), store.Project{Name: "old", GitURL: "http://127.0.0.1:9/nothing.git", GitRef: "a..b", Path: ".", Conn3xPath: exe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := fmt.Sprintf("/projects/%d", id)
+	if resp, body := e.get(old); resp.StatusCode != http.StatusOK || !strings.Contains(body, `<p class="error">`) || !strings.Contains(body, "a branch or tag name git accepts") {
+		t.Errorf("saved bad ref: %d\n%s", resp.StatusCode, body)
+	}
+	runPath, _ := e.plan(t, old)
+	if _, body := e.get(runPath); !strings.Contains(body, `class="status failed"`) || !strings.Contains(body, "a branch or tag name git accepts") || strings.Contains(body, "git clone") {
+		t.Errorf("plan of a saved bad ref:\n%s", body)
+	}
+}
+
 func TestDeletedProjectLink(t *testing.T) {
 	e := setup(t)
 	exe, _ := os.Executable()

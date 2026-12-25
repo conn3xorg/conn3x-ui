@@ -460,12 +460,12 @@ func projectForm(r *http.Request) (store.Project, error) {
 	if err := run.ValidateGitURL(p.GitURL); err != nil {
 		return p, err
 	}
-	if strings.HasPrefix(p.GitRef, "-") || strings.ContainsAny(p.GitRef, " \t\n") {
-		return p, errors.New("that isn't a branch or tag name")
+	if err := run.ValidateGitRef(p.GitRef); err != nil {
+		return p, err
 	}
 	p.Path = path.Clean(strings.ReplaceAll(p.Path, "\\", "/"))
-	if path.IsAbs(p.Path) || p.Path == ".." || strings.HasPrefix(p.Path, "../") {
-		return p, errors.New("the path must be inside the repository, like circuits/web")
+	if err := run.ValidateRepoPath(p.Path); err != nil {
+		return p, err
 	}
 	var env []string
 	for _, l := range strings.Split(strings.ReplaceAll(r.PostFormValue("env"), "\r\n", "\n"), "\n") {
@@ -557,7 +557,15 @@ func (s *Server) project(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.projectPage(w, r, p, p, role, http.StatusOK, "")
+	// A project saved before the branch and path checks may hold a value
+	// they now refuse; say so on the page rather than at the next plan.
+	msg := ""
+	if err := run.ValidateGitRef(p.GitRef); err != nil {
+		msg = err.Error()
+	} else if err := run.ValidateRepoPath(p.Path); err != nil {
+		msg = err.Error()
+	}
+	s.projectPage(w, r, p, p, role, http.StatusOK, msg)
 }
 
 // projectPage renders the project page with form in its settings. Only a
