@@ -56,6 +56,21 @@ func TestHider(t *testing.T) {
 	}
 }
 
+func TestHiderLineEndings(t *testing.T) {
+	for _, v := range []string{"part-one\rpart-two", "part-one\r\npart-two", "part-one\rpart-two\r"} {
+		h := hider([]store.Secret{{Name: "k", Value: []byte(v)}})
+		for _, in := range []string{v, "part-one\n", "x part-two y\n"} {
+			if out := h.Replace(in); strings.Contains(out, "part-") || !strings.Contains(out, "<hidden>") {
+				t.Errorf("secret %q: %q became %q", v, in, out)
+			}
+		}
+		// An empty line between CRs isn't a mask, so plain text stays.
+		if out := h.Replace("ok: part one\n"); out != "ok: part one\n" {
+			t.Errorf("secret %q: plain text became %q", v, out)
+		}
+	}
+}
+
 func TestRemoveLeftovers(t *testing.T) {
 	data, outside := t.TempDir(), t.TempDir()
 	r := &Runner{DataDir: data}
