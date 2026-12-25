@@ -7,8 +7,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/conn3xorg/conn3x-ui/internal/store"
@@ -244,10 +247,42 @@ func TestValidateRepoPath(t *testing.T) {
 // checkout re-checks a saved project's path before it runs git, since a
 // project saved before the form checked it may leave the repository.
 func TestCheckoutRefusesSavedPath(t *testing.T) {
-	r := &Runner{Git: filepath.Join(t.TempDir(), "git-must-not-run")}
-	_, _, _, err := r.checkout(context.Background(), 1, store.Project{GitURL: "https://example.com/r.git", GitRef: "main", Path: "../x"}, "", nil)
+	st, err := store.Open(filepath.Join(t.TempDir(), "ui.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	// The git binary doesn't exist, so reaching the clone gives a git
+	// clone error instead of the validator's.
+	r := &Runner{Store: st, Log: log.New(io.Discard, "", 0), Git: filepath.Join(t.TempDir(), "git-must-not-run")}
+	_, _, _, err = r.checkout(context.Background(), 1, store.Project{GitURL: "https://example.com/r.git", GitRef: "main", Path: "../x"}, "", nil)
 	if want := ValidateRepoPath("../x"); err == nil || want == nil || err.Error() != want.Error() {
 		t.Errorf("checkout: %v, want %v", err, want)
+	}
+}
+
+// A symlink in the repository that resolves into .git is refused; one to
+// an ordinary directory in the repository still works.
+func TestWorkDirRefusesSymlinkIntoGit(t *testing.T) {
+	repo := t.TempDir()
+	for _, d := range []string{".git/hooks", "circuits/web"} {
+		if err := os.MkdirAll(filepath.Join(repo, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	links := map[string]string{"viahooks": ".git/hooks", "viagit": ".git", "circuits/deep": "../.git/hooks", "web": "circuits/web"}
+	for name, to := range links {
+		if err := os.Symlink(to, filepath.Join(repo, name)); err != nil {
+			t.Skipf("no symlinks here: %v", err)
+		}
+	}
+	for _, p := range []string{"viahooks", "viagit", "circuits/deep"} {
+		if _, err := workDir(repo, p); err == nil || !strings.Contains(err.Error(), ".git") {
+			t.Errorf("workDir(%q): %v", p, err)
+		}
+	}
+	if work, err := workDir(repo, "web"); err != nil || filepath.Base(work) != "web" {
+		t.Errorf("workDir(web) = %q, %v", work, err)
 	}
 }
 

@@ -1099,8 +1099,14 @@ func workDir(repo, path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("path %q is not a directory in the repository", path)
 	}
-	if rel, err := filepath.Rel(root, work); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, err := filepath.Rel(root, work)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q leaves the repository", path)
+	}
+	// A symlink in the repository can still point into .git, where the
+	// plan file would sit beside the clone's hooks and config.
+	if first, _, _ := strings.Cut(rel, string(filepath.Separator)); strings.EqualFold(first, ".git") {
+		return "", fmt.Errorf("path %q leads into the repository's .git directory", path)
 	}
 	if st, err := os.Stat(work); err != nil || !st.IsDir() {
 		return "", fmt.Errorf("path %q is not a directory in the repository", path)
