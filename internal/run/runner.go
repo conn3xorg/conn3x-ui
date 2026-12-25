@@ -720,7 +720,8 @@ func hider(secrets []store.Secret) *strings.Replacer {
 	for _, s := range secrets {
 		v := string(s.Value)
 		olds = append(olds, v, jsonString(v, true), jsonString(v, false))
-		for _, l := range strings.Split(v, "\n") {
+		// Lines end in LF, CRLF or a lone CR (#142).
+		for _, l := range strings.FieldsFunc(v, func(r rune) bool { return r == '\r' || r == '\n' }) {
 			olds = append(olds, strings.TrimSpace(l))
 		}
 	}
