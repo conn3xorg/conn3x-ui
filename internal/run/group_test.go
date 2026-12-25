@@ -202,6 +202,40 @@ func TestValidateGitURL(t *testing.T) {
 	}
 }
 
+// The table mirrors git check-ref-format --branch (git 2.55), with one
+// deliberate difference: git reads a lone "@" as HEAD, which a clone
+// can't take, so it's refused here.
+func TestValidateGitRef(t *testing.T) {
+	ok := []string{"main", "v1.2.3", "release/2026-12", "feature/a.b", "user@host", "a@b", "a{b}", "é-branch", "a-.b", "refs/heads/x", "x.lock.y", `"><script>`} // git takes the last; the page escapes it
+	bad := []string{"", "@", "HEAD", "-main", "a b", "a..b", "a~1", "a^", "a:b", "a?", "a*", "a[b", `a\b`, "/a", "a/", "a//b", "a.",
+		"a@{1}", "@{-1}", ".hidden", "a/.hidden", "a.lock", "a/b.lock/c", "a.lock/b", "a/./b", "a\tb", "a\nb", "a\x00b", "a\x7fb"}
+	for _, r := range ok {
+		if err := ValidateGitRef(r); err != nil {
+			t.Errorf("%q: %v", r, err)
+		}
+	}
+	for _, r := range bad {
+		if ValidateGitRef(r) == nil {
+			t.Errorf("%q accepted", r)
+		}
+	}
+}
+
+func TestValidateRepoPath(t *testing.T) {
+	ok := []string{".", "circuits", "circuits/web", "a..b", "..hidden", "é"}
+	bad := []string{"", "/etc", "..", "../x", "a/../../x", "a/", "./a", "a//b", `a\b`, "a\tb", "a\x00b", "a\x7fb"}
+	for _, p := range ok {
+		if err := ValidateRepoPath(p); err != nil {
+			t.Errorf("%q: %v", p, err)
+		}
+	}
+	for _, p := range bad {
+		if ValidateRepoPath(p) == nil {
+			t.Errorf("%q accepted", p)
+		}
+	}
+}
+
 func TestHostOutcomes(t *testing.T) {
 	hook := func(typ, host, step string) []byte {
 		return []byte(fmt.Sprintf(`{"type":%q,"hook":{"resource":{"addr":"a.%s","conn3x":{"circuit":"box","step":%q,"host":%q}},"action":"create"}}`, typ, step, step, host))

@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -842,6 +843,13 @@ func (r *Runner) checkout(ctx context.Context, id int64, p store.Project, sha st
 		return "", "", "", err
 	}
 
+	// A project saved before these checks may hold a value they refuse.
+	if err = ValidateGitRef(p.GitRef); err != nil {
+		return "", "", "", err
+	}
+	if err = ValidateRepoPath(p.Path); err != nil {
+		return "", "", "", err
+	}
 	r.note(id, fmt.Sprintf("git clone --depth 1 --branch %s %s", p.GitRef, redactURL(p.GitURL)))
 	if out, err := r.git(ctx, env, "clone", "--quiet", "--depth", "1", "--branch", p.GitRef, "--", p.GitURL, repo); err != nil {
 		return "", "", "", fmt.Errorf("git clone: %v: %s", err, strings.TrimSpace(string(out)))
@@ -1229,6 +1237,45 @@ func (w noteWriter) Write(b []byte) (int, error) {
 		}
 	}
 	return len(b), nil
+}
+
+// ValidateGitRef applies git check-ref-format --branch's rules, so a branch
+// or tag that git could never have is refused on the form, not at clone.
+func ValidateGitRef(ref string) error {
+	bad := func() error { return fmt.Errorf("%q isn't a branch or tag name git accepts", ref) }
+	switch {
+	case ref == "", ref == "@", ref == "HEAD", strings.HasPrefix(ref, "-"),
+		strings.HasPrefix(ref, "/"), strings.HasSuffix(ref, "/"), strings.HasSuffix(ref, "."),
+		strings.Contains(ref, ".."), strings.Contains(ref, "//"), strings.Contains(ref, "@{"),
+		strings.ContainsAny(ref, " ~^:?*[\\\x7f"):
+		return bad()
+	}
+	for _, c := range ref {
+		if c < 0x20 {
+			return bad()
+		}
+	}
+	for _, part := range strings.Split(ref, "/") {
+		if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return bad()
+		}
+	}
+	return nil
+}
+
+// ValidateRepoPath accepts a clean, relative, slash-separated path that
+// stays inside the repository; "." is the repository itself.
+func ValidateRepoPath(p string) error {
+	switch {
+	case p != path.Clean(p), path.IsAbs(p), p == "..", strings.HasPrefix(p, "../"), strings.ContainsAny(p, "\\\x7f"):
+		return errors.New("the path must be inside the repository, like circuits/web")
+	}
+	for _, c := range p {
+		if c < 0x20 {
+			return errors.New("the path can't hold control characters")
+		}
+	}
+	return nil
 }
 
 var scpLike = regexp.MustCompile(`^(?:[\w.-]+@)?[\w.-]+:[\w./~-][^\s:]*$`)
