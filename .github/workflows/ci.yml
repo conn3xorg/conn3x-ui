@@ -13,6 +13,13 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-24.04, macos-15]
+        # internal/web's race tests take 7.4 to 8.2 minutes on macOS, too
+        # close to 9m (#141); Linux keeps the tighter budget.
+        include:
+          - os: ubuntu-24.04
+            timeout: 9m
+          - os: macos-15
+            timeout: 15m
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -27,7 +34,9 @@ jobs:
       # released conn3x once one carries the conn3x step object.
       # -timeout fails a hung test with every goroutine's stack, well before
       # the runner's own limit cancels the job and its log is lost.
-      - run: go test -race -timeout 9m ./...
+      # Unfiltered on purpose: each package's "ok" line keeps its duration,
+      # so the next creep toward the timeout shows in the log.
+      - run: go test -race -timeout ${{ matrix.timeout }} ./...
 
   # The store's, runner's and web tests again, each in a schema of its own
   # on PostgreSQL (conn3xorg/conn3x#1769), with two instances sharing one.
