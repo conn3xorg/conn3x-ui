@@ -1099,8 +1099,14 @@ func workDir(repo, path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("path %q is not a directory in the repository", path)
 	}
-	if rel, err := filepath.Rel(root, work); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, err := filepath.Rel(root, work)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q leaves the repository", path)
+	}
+	// A symlink in the repository can still point into .git, where the
+	// plan file would sit beside the clone's hooks and config.
+	if first, _, _ := strings.Cut(rel, string(filepath.Separator)); strings.EqualFold(first, ".git") {
+		return "", fmt.Errorf("path %q leads into the repository's .git directory", path)
 	}
 	if st, err := os.Stat(work); err != nil || !st.IsDir() {
 		return "", fmt.Errorf("path %q is not a directory in the repository", path)
@@ -1264,11 +1270,19 @@ func ValidateGitRef(ref string) error {
 }
 
 // ValidateRepoPath accepts a clean, relative, slash-separated path that
-// stays inside the repository; "." is the repository itself.
+// stays inside the repository and out of its .git; "." is the repository
+// itself.
 func ValidateRepoPath(p string) error {
 	switch {
 	case p != path.Clean(p), path.IsAbs(p), p == "..", strings.HasPrefix(p, "../"), strings.ContainsAny(p, "\\\x7f"):
 		return errors.New("the path must be inside the repository, like circuits/web")
+	}
+	// A run writes its plan file into the path, so .git would let it reach
+	// the clone's hooks and config; case-insensitive for macOS and Windows.
+	for _, part := range strings.Split(p, "/") {
+		if strings.EqualFold(part, ".git") {
+			return errors.New("the path can't be in the repository's .git directory")
+		}
 	}
 	for _, c := range p {
 		if c < 0x20 {
