@@ -1167,6 +1167,107 @@ func TestOldRunOutputShownClean(t *testing.T) {
 	}
 }
 
+// A CR in a run's output, alone or in a CRLF, ends an SSE line as LF
+// does, so it mustn't let output start event, id or retry fields of its
+// own: the stream carries it as data lines, and the real done event and
+// ids are the only ones (#138).
+func TestRunStreamCarriesCRAsData(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	ctx := context.Background()
+	path := e.createProject(t, "cr", "https://example.invalid/repo", "", "", "")
+	projectID, err := strconv.ParseInt(strings.TrimPrefix(path, "/projects/"), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := e.st.CreateRun(ctx, projectID, store.KindPlan, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.StartRun(ctx, runID); err != nil {
+		t.Fatal(err)
+	}
+	msg, _ := json.Marshal(map[string]any{"type": "conn3x_ui", "@message": "stderr: a\rid: 77\rretry: 1"})
+	for _, l := range [][]byte{
+		[]byte("\revent: done\rdata: x\r\r"),
+		[]byte("id: 99\r\rid: 99\r\n"),
+		msg,
+		[]byte("10%\r\n20%\r30%"),
+	} {
+		if _, err := e.st.AppendEvent(ctx, runID, l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.st.FinishRun(ctx, runID, store.StatusSucceeded, ""); err != nil {
+		t.Fatal(err)
+	}
+	runPath := "/runs/" + strconv.FormatInt(runID, 10)
+
+	// fields reads the stream as a browser does: CRLF, CR and LF all end
+	// a line, and a field is its name up to the first colon.
+	fields := func(lastID string) (names, ids, data []string, body string) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", e.base+runPath+"/events", nil)
+		if lastID != "" {
+			req.Header.Set("Last-Event-ID", lastID)
+		}
+		resp, err := e.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		body = string(b)
+		for _, l := range regexp.MustCompile(`\r\n|\r|\n`).Split(body, -1) {
+			if l == "" {
+				continue
+			}
+			name, value, _ := strings.Cut(l, ":")
+			value = strings.TrimPrefix(value, " ")
+			names = append(names, name)
+			switch name {
+			case "id":
+				ids = append(ids, value)
+			case "data":
+				data = append(data, value)
+			}
+		}
+		return names, ids, data, body
+	}
+
+	names, ids, data, body := fields("")
+	events := 0
+	for _, n := range names {
+		switch n {
+		case "event":
+			events++
+		case "id", "data":
+		default:
+			t.Errorf("stream has a %q field:\n%q", n, body)
+		}
+	}
+	if events != 1 || !strings.HasSuffix(body, "event: done\ndata: \n\n") {
+		t.Errorf("stream doesn't end with the one real done event:\n%q", body)
+	}
+	if want := []string{"1", "2", "3", "4"}; !slices.Equal(ids, want) {
+		t.Errorf("ids = %q, want %q:\n%q", ids, want, body)
+	}
+	for _, want := range []string{"event: done", "data: x", "id: 99", "id: 77", "retry: 1", "10%", "20%", "30%"} {
+		if !slices.Contains(data, want) {
+			t.Errorf("data lacks %q: %q", want, data)
+		}
+	}
+	// Progress output is a data line per step, with no CR left over.
+	if strings.Contains(body, "\r") || !strings.Contains(body, "id: 4\ndata: 10%\ndata: 20%\ndata: 30%\n\n") {
+		t.Errorf("progress isn't separate data lines:\n%q", body)
+	}
+
+	// Resuming after line 2 gives lines 3 and 4, whatever line 2 held.
+	if _, ids, _, body := fields("2"); !slices.Equal(ids, []string{"3", "4"}) {
+		t.Errorf("resume after 2: ids = %q:\n%q", ids, body)
+	}
+}
+
 func TestPagesCantBeFramed(t *testing.T) {
 	e := setup(t)
 	resp, err := e.Get(e.base + "/login")

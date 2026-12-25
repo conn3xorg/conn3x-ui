@@ -1081,7 +1081,7 @@ func (s *Server) runEvents(w http.ResponseWriter, r *http.Request) {
 		after, _ = strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 	}
 	send := func(seq int64, line []byte) {
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", seq, strings.ReplaceAll(lineText(line), "\n", "\ndata: "))
+		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", seq, strings.ReplaceAll(sseNewlines.Replace(lineText(line)), "\n", "\ndata: "))
 	}
 	done := func() { fmt.Fprint(w, "event: done\ndata: \n\n") }
 	if s.Store.Shared() {
@@ -1130,6 +1130,10 @@ func (s *Server) runEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// sseNewlines makes every line ending SSE knows (CRLF, CR, LF) an LF, so
+// a line's text can only become data fields, never event, id or retry.
+var sseNewlines = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 
 func streamHeaders(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/event-stream")
