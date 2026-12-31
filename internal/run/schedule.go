@@ -7,10 +7,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"hash/fnv"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -184,15 +185,18 @@ func (r *Runner) Tick(ctx context.Context, now time.Time) {
 			continue
 		}
 		t, err := time.Parse(time.RFC3339, since)
-		var due bool
+		var slot time.Time
 		if err == nil {
-			due, err = Due(p.Schedule, t, now)
+			var next func(time.Time) time.Time
+			if next, err = ParseSchedule(p.Schedule); err == nil {
+				slot = next(t)
+			}
 		}
 		if err != nil {
 			r.Log.Printf("schedule: project %d: %v", p.ID, err)
 			continue
 		}
-		if due && r.splay(p, now) {
+		if !slot.After(now) && splay(p, slot, now) {
 			// ErrNotApplicable: another instance just started it.
 			if _, err := r.StartDrift(ctx, p, 0); err != nil && !errors.Is(err, store.ErrNotApplicable) {
 				r.Log.Printf("schedule: project %d: %v", p.ID, err)
@@ -201,26 +205,29 @@ func (r *Runner) Tick(ctx context.Context, now time.Time) {
 	}
 }
 
-// splay says whether a due check of p should start at now. With a splay,
-// the first time it's due picks a random delay up to that many minutes,
-// fresh each time, so projects on the same schedule don't all start at
-// once; the check starts once the delay has passed.
-func (r *Runner) splay(p store.Project, now time.Time) bool {
+// splay says whether a check of p due at slot should start at now. With a
+// splay, the delay is derived from the project ID and slot so every
+// instance picks the same time: a leader change doesn't shift it, projects
+// on the same schedule still spread out, and each slot gets a fresh delay.
+func splay(p store.Project, slot, now time.Time) bool {
 	if p.SplayMinutes <= 0 {
 		return true
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	at, ok := r.splayed[p.ID]
-	if !ok {
-		at = now.Add(time.Duration(rand.Int64N(int64(p.SplayMinutes) * int64(time.Minute))))
-		r.splayed[p.ID] = at
+	return !now.Before(slot.Add(splayDelay(p.ID, slot, p.SplayMinutes)))
+}
+
+// splayDelay returns a deterministic delay in [0, minutes) for a project's
+// scheduled slot.
+func splayDelay(projectID int64, slot time.Time, minutes int) time.Duration {
+	if minutes <= 0 {
+		return 0
 	}
-	if now.Before(at) {
-		return false
-	}
-	delete(r.splayed, p.ID)
-	return true
+	var buf [16]byte
+	binary.BigEndian.PutUint64(buf[:8], uint64(projectID))
+	binary.BigEndian.PutUint64(buf[8:], uint64(slot.UTC().Unix()))
+	h := fnv.New64a()
+	h.Write(buf[:])
+	return time.Duration(h.Sum64() % uint64(time.Duration(minutes)*time.Minute))
 }
 
 // ValidateWebhookURL accepts an http or https URL with a host.

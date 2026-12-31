@@ -134,33 +134,38 @@ func TestOnlyHandlersDrifted(t *testing.T) {
 	}
 }
 
-// A splay holds a due check back by a delay it picks once, then lets it
-// start; a fresh delay is picked the next time.
+// A splay holds a due check back by a deterministic delay derived from the
+// project ID and scheduled slot, so every instance agrees on when it starts.
 func TestSplay(t *testing.T) {
-	r := &Runner{splayed: map[int64]time.Time{}}
-	now := time.Date(2026, 11, 17, 3, 0, 0, 0, time.UTC)
-	if !r.splay(store.Project{ID: 1}, now) {
+	slot := time.Date(2026, 11, 17, 3, 0, 0, 0, time.UTC)
+	if !splay(store.Project{ID: 1}, slot, slot) {
 		t.Error("no splay held a check back")
 	}
 	p := store.Project{ID: 2, SplayMinutes: 30}
-	if r.splay(p, now) && r.splayed[2].IsZero() {
-		// rand picked 0: allowed, and nothing is left pending.
-		return
+	d := splayDelay(p.ID, slot, p.SplayMinutes)
+	if d < 0 || d >= 30*time.Minute {
+		t.Fatalf("delay %v out of range", d)
 	}
-	at := r.splayed[2]
-	if at.Before(now) || !at.Before(now.Add(30*time.Minute)) {
-		t.Fatalf("delay to %v", at)
+	// Deterministic across calls and independent of timezone representation.
+	if got := splayDelay(p.ID, slot.In(time.FixedZone("UTC+5", 5*3600)), p.SplayMinutes); got != d {
+		t.Errorf("delay shifted with timezone: got %v, want %v", got, d)
 	}
-	if r.splay(p, at.Add(-time.Second)) {
+	// Different projects on the same slot spread out.
+	if other := splayDelay(3, slot, p.SplayMinutes); other == d {
+		t.Errorf("different projects got identical delay %v on the same slot", d)
+	}
+	// Next slot picks a fresh delay.
+	if next := splayDelay(p.ID, slot.Add(24*time.Hour), p.SplayMinutes); next == d {
+		t.Errorf("consecutive slots got identical delay %v", d)
+	}
+	at := slot.Add(d)
+	if d > 0 && splay(p, slot, at.Add(-time.Second)) {
 		t.Error("started before its delay")
 	}
-	if r.splayed[2] != at {
-		t.Error("the delay was picked again while waiting")
-	}
-	if !r.splay(p, at) {
+	if !splay(p, slot, at) {
 		t.Error("didn't start once its delay passed")
 	}
-	if _, ok := r.splayed[2]; ok {
-		t.Error("the delay stayed for next time")
+	if !splay(p, slot, at.Add(time.Minute)) {
+		t.Error("didn't start after its delay passed")
 	}
 }
