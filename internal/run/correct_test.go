@@ -4,8 +4,13 @@
 package run
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -165,7 +170,223 @@ func TestSplay(t *testing.T) {
 	if !splay(p, slot, at) {
 		t.Error("didn't start once its delay passed")
 	}
-	if !splay(p, slot, at.Add(time.Minute)) {
+	if nextTick := at.Add(time.Minute); nextTick.Before(slot.Add(30*time.Minute)) && !splay(p, slot, nextTick) {
 		t.Error("didn't start after its delay passed")
+	}
+}
+
+func TestSplayCatchUpAfterDowntime(t *testing.T) {
+	slot := time.Date(2026, 11, 17, 3, 0, 0, 0, time.UTC)
+	recoverAt := time.Date(2026, 11, 17, 3, 35, 0, 0, time.UTC)
+	const minutes = 30
+	window := minutes * time.Minute
+	anchor := slot.Add(window) // 03:30
+
+	future := 0
+	seen := make(map[time.Time]bool)
+	for id := int64(1); id <= 50; id++ {
+		p := store.Project{ID: id, SplayMinutes: minutes}
+		start := splayStart(p.ID, slot, recoverAt, p.SplayMinutes)
+		if start.Before(anchor) || !start.Before(anchor.Add(window)) {
+			t.Fatalf("project %d: start %v outside recovery window [%v, %v)", id, start, anchor, anchor.Add(window))
+		}
+		seen[start] = true
+		if !splay(p, slot, recoverAt) {
+			future++
+			if !start.After(recoverAt) {
+				t.Errorf("project %d: not due at %v but start %v is not in the future", id, recoverAt, start)
+			}
+		}
+	}
+	if future == 0 {
+		t.Fatal("all 50 projects started immediately on recovery instead of spreading across a fresh window")
+	}
+	if len(seen) < 25 {
+		t.Errorf("expected well-distributed start times across 50 projects, got only %d distinct", len(seen))
+	}
+}
+
+func TestSplayDeterminismAndConsistency(t *testing.T) {
+	slot := time.Date(2026, 11, 17, 3, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 11, 17, 3, 35, 0, 0, time.UTC)
+	p := store.Project{ID: 42, SplayMinutes: 30}
+
+	want := splayStart(p.ID, slot, now, p.SplayMinutes)
+	for range 10 {
+		if got := splayStart(p.ID, slot, now, p.SplayMinutes); !got.Equal(want) {
+			t.Fatalf("repeated calculation changed start time: got %v, want %v", got, want)
+		}
+	}
+	// Two independent evaluations (e.g. after a restart or leader change)
+	// agree on the start time and readiness because no per-instance state is used.
+	anchor := slot.Add(time.Duration(p.SplayMinutes) * time.Minute)
+	if want.After(anchor) && splay(p, slot, want.Add(-time.Second)) {
+		t.Error("project started before its computed start time")
+	}
+	if !splay(p, slot, want) {
+		t.Error("project did not start at its computed start time")
+	}
+}
+
+func TestSplayAnchorBoundaries(t *testing.T) {
+	slot := time.Date(2026, 11, 17, 3, 0, 0, 0, time.UTC)
+	const minutes = 30
+	window := minutes * time.Minute
+	id := int64(7)
+
+	// Zero or negative splay minutes are safe and return slot immediately.
+	if got := splayStart(id, slot, slot.Add(45*time.Minute), 0); !got.Equal(slot) {
+		t.Errorf("zero splay: got %v, want %v", got, slot)
+	}
+	if got := splayStart(id, slot, slot.Add(45*time.Minute), -10); !got.Equal(slot) {
+		t.Errorf("negative splay: got %v, want %v", got, slot)
+	}
+	if !splay(store.Project{ID: id, SplayMinutes: -5}, slot, slot) {
+		t.Error("negative splay held a check back")
+	}
+
+	// Just before the slot: anchored at slot.
+	beforeStart := splayStart(id, slot, slot.Add(-time.Second), minutes)
+	atSlotStart := splayStart(id, slot, slot, minutes)
+	if !beforeStart.Equal(atSlotStart) {
+		t.Errorf("before slot anchor mismatch: got %v, want %v", beforeStart, atSlotStart)
+	}
+
+	// Same anchor across [03:00, 03:30).
+	endOfFirst := splayStart(id, slot, slot.Add(window-time.Nanosecond), minutes)
+	if !endOfFirst.Equal(atSlotStart) {
+		t.Errorf("start shifted within first window: got %v, want %v", endOfFirst, atSlotStart)
+	}
+
+	// Exact boundary at 03:30 transitions to the next window [03:30, 04:00).
+	nextAnchor := slot.Add(window)
+	nextStart := splayStart(id, slot, nextAnchor, minutes)
+	if nextStart.Before(nextAnchor) || !nextStart.Before(nextAnchor.Add(window)) {
+		t.Errorf("next window start %v outside [%v, %v)", nextStart, nextAnchor, nextAnchor.Add(window))
+	}
+	if !splayStart(id, slot, nextAnchor.Add(window-time.Second), minutes).Equal(nextStart) {
+		t.Errorf("start shifted within second window")
+	}
+
+	// Two windows later at 04:00 transitions to [04:00, 04:30).
+	thirdAnchor := slot.Add(2 * window)
+	thirdStart := splayStart(id, slot, thirdAnchor, minutes)
+	if thirdStart.Before(thirdAnchor) || !thirdStart.Before(thirdAnchor.Add(window)) {
+		t.Errorf("third window start %v outside [%v, %v)", thirdStart, thirdAnchor, thirdAnchor.Add(window))
+	}
+	// Timezone independence applies across anchor transitions.
+	tzSlot := slot.In(time.FixedZone("UTC+5", 5*3600))
+	tzNow := nextAnchor.In(time.FixedZone("UTC-4", -4*3600))
+	if got := splayStart(id, tzSlot, tzNow, minutes); !got.Equal(nextStart) {
+		t.Errorf("start shifted with timezone: got %v, want %v", got, nextStart)
+	}
+}
+
+func TestTickSplayCatchUp(t *testing.T) {
+	const (
+		schedule = "0 3 * * *"
+		minutes  = 30
+		nProj    = 20
+	)
+	next, err := ParseSchedule(schedule)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// runOnce opens a fresh store with nProj identical scheduled projects,
+	// ticks a new Runner at recovery time (slot + 35m), and returns which
+	// project IDs were started vs deferred.
+	runOnce := func(t *testing.T) (started, deferred map[int64]bool) {
+		t.Helper()
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "ui.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+
+		var projects []store.Project
+		for i := range nProj {
+			id, err := st.CreateProject(ctx, store.Project{
+				Name:         "p" + string(rune('a'+i)),
+				GitURL:       "https://example.com/repo.git",
+				GitRef:       "main",
+				Path:         ".",
+				Schedule:     schedule,
+				SplayMinutes: minutes,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := st.Project(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			projects = append(projects, p)
+		}
+
+		// Compute the shared due slot from UpdatedAt and simulate recovery at +45m
+		// (past the original 30m splay window, halfway into the next anchor window).
+		base, err := time.Parse(time.RFC3339, projects[0].UpdatedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slot := next(base)
+		recoverAt := slot.Add(45 * time.Minute)
+
+		r := mustNew(t, ctx, st, t.TempDir())
+		r.Log = log.New(io.Discard, "", 0)
+		// Missing git binary makes started drift checks fail fast without network access.
+		r.Git = filepath.Join(t.TempDir(), "git-must-not-run")
+		t.Cleanup(r.Wait)
+
+		r.Tick(ctx, recoverAt)
+		r.Wait()
+
+		started = make(map[int64]bool)
+		deferred = make(map[int64]bool)
+		for _, p := range projects {
+			updatedAt, err := time.Parse(time.RFC3339, p.UpdatedAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pSlot := next(updatedAt)
+			start := splayStart(p.ID, pSlot, recoverAt, p.SplayMinutes)
+			wantStart := !start.After(recoverAt)
+
+			_, runErr := st.LastRun(ctx, p.ID, store.KindDrift)
+			switch {
+			case runErr == nil:
+				started[p.ID] = true
+				if !wantStart {
+					t.Errorf("project %d started at %v, but anchor start is %v", p.ID, recoverAt, start)
+				}
+			case errors.Is(runErr, store.ErrNotFound):
+				deferred[p.ID] = true
+				if wantStart {
+					t.Errorf("project %d deferred at %v, but anchor start is %v", p.ID, recoverAt, start)
+				}
+			default:
+				t.Fatalf("LastRun(%d): %v", p.ID, runErr)
+			}
+		}
+		return started, deferred
+	}
+
+	started1, deferred1 := runOnce(t)
+	if len(started1) == 0 || len(deferred1) == 0 {
+		t.Fatalf("expected both started and deferred projects on recovery, got %d started and %d deferred", len(started1), len(deferred1))
+	}
+
+	// An independent runner processing the same projects and slot makes the
+	// exact same start/defer decisions.
+	started2, deferred2 := runOnce(t)
+	if len(started1) != len(started2) || len(deferred1) != len(deferred2) {
+		t.Fatalf("independent runners differed: (%d,%d) vs (%d,%d)", len(started1), len(deferred1), len(started2), len(deferred2))
+	}
+	for id := range started1 {
+		if !started2[id] {
+			t.Errorf("project %d started on runner 1 but not runner 2", id)
+		}
 	}
 }

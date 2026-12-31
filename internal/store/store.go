@@ -643,9 +643,10 @@ type Project struct {
 	// handler with nobody approving. Off, a plan in which a handler will
 	// or may run waits for a person.
 	ScheduleRunsHandlers bool
-	// SplayMinutes delays each due drift check by a random time up to this
-	// many minutes, picked fresh each time, so projects on one schedule
-	// don't all start at once. 0 starts it as soon as it's due.
+	// SplayMinutes delays each due drift check by a deterministic time up to
+	// this many minutes, derived from the project ID and the splay window
+	// anchor, so projects on one schedule don't all start at once and every
+	// instance agrees on the start time. 0 starts it as soon as it's due.
 	SplayMinutes int
 	// NotifyEmail is the comma-separated addresses that get an email
 	// whenever the webhook would get a POST.

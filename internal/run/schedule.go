@@ -107,17 +107,6 @@ func cronPart(set uint64, part string, first, last int) (uint64, error) {
 	return set, nil
 }
 
-// Due says whether a project's drift check is due at now, given when its
-// last one started, or when the project was last saved if it has none. A
-// check missed while conn3x-ui was down is due once, not once a slot.
-func Due(schedule string, last, now time.Time) (bool, error) {
-	next, err := ParseSchedule(schedule)
-	if err != nil {
-		return false, err
-	}
-	return !next(last).After(now), nil
-}
-
 // Schedule queues each project's drift checks as they come due, checking
 // once a minute and once at start, until ctx is done. When other instances
 // share the database, only the one holding the schedule's lease starts
@@ -206,14 +195,31 @@ func (r *Runner) Tick(ctx context.Context, now time.Time) {
 }
 
 // splay says whether a check of p due at slot should start at now. With a
-// splay, the delay is derived from the project ID and slot so every
-// instance picks the same time: a leader change doesn't shift it, projects
-// on the same schedule still spread out, and each slot gets a fresh delay.
+// splay, the delay is derived from the project ID and the current splay
+// window's anchor so every instance picks the same time: a leader change
+// doesn't shift it, projects on the same schedule still spread out, and
+// recovering after downtime spreads missed checks across a fresh window
+// instead of starting them all at once.
 func splay(p store.Project, slot, now time.Time) bool {
 	if p.SplayMinutes <= 0 {
 		return true
 	}
-	return !now.Before(slot.Add(splayDelay(p.ID, slot, p.SplayMinutes)))
+	return !now.Before(splayStart(p.ID, slot, now, p.SplayMinutes))
+}
+
+// splayStart returns the deterministic start time for a project's drift
+// check in the splay window containing now, anchored at multiples of
+// minutes after slot.
+func splayStart(projectID int64, slot, now time.Time, minutes int) time.Time {
+	if minutes <= 0 {
+		return slot
+	}
+	window := time.Duration(minutes) * time.Minute
+	anchor := slot
+	if !now.Before(slot) {
+		anchor = slot.Add(time.Duration(now.Sub(slot)/window) * window)
+	}
+	return anchor.Add(splayDelay(projectID, anchor, minutes))
 }
 
 // splayDelay returns a deterministic delay in [0, minutes) for a project's
