@@ -7,10 +7,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"hash/fnv"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -106,17 +107,6 @@ func cronPart(set uint64, part string, first, last int) (uint64, error) {
 	return set, nil
 }
 
-// Due says whether a project's drift check is due at now, given when its
-// last one started, or when the project was last saved if it has none. A
-// check missed while conn3x-ui was down is due once, not once a slot.
-func Due(schedule string, last, now time.Time) (bool, error) {
-	next, err := ParseSchedule(schedule)
-	if err != nil {
-		return false, err
-	}
-	return !next(last).After(now), nil
-}
-
 // Schedule queues each project's drift checks as they come due, checking
 // once a minute and once at start, until ctx is done. When other instances
 // share the database, only the one holding the schedule's lease starts
@@ -184,15 +174,18 @@ func (r *Runner) Tick(ctx context.Context, now time.Time) {
 			continue
 		}
 		t, err := time.Parse(time.RFC3339, since)
-		var due bool
+		var slot time.Time
 		if err == nil {
-			due, err = Due(p.Schedule, t, now)
+			var next func(time.Time) time.Time
+			if next, err = ParseSchedule(p.Schedule); err == nil {
+				slot = next(t)
+			}
 		}
 		if err != nil {
 			r.Log.Printf("schedule: project %d: %v", p.ID, err)
 			continue
 		}
-		if due && r.splay(p, now) {
+		if !slot.After(now) && splay(p, slot, now) {
 			// ErrNotApplicable: another instance just started it.
 			if _, err := r.StartDrift(ctx, p, 0); err != nil && !errors.Is(err, store.ErrNotApplicable) {
 				r.Log.Printf("schedule: project %d: %v", p.ID, err)
@@ -201,26 +194,46 @@ func (r *Runner) Tick(ctx context.Context, now time.Time) {
 	}
 }
 
-// splay says whether a due check of p should start at now. With a splay,
-// the first time it's due picks a random delay up to that many minutes,
-// fresh each time, so projects on the same schedule don't all start at
-// once; the check starts once the delay has passed.
-func (r *Runner) splay(p store.Project, now time.Time) bool {
+// splay says whether a check of p due at slot should start at now. With a
+// splay, the delay is derived from the project ID and the current splay
+// window's anchor so every instance picks the same time: a leader change
+// doesn't shift it, projects on the same schedule still spread out, and
+// recovering after downtime spreads missed checks across a fresh window
+// instead of starting them all at once.
+func splay(p store.Project, slot, now time.Time) bool {
 	if p.SplayMinutes <= 0 {
 		return true
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	at, ok := r.splayed[p.ID]
-	if !ok {
-		at = now.Add(time.Duration(rand.Int64N(int64(p.SplayMinutes) * int64(time.Minute))))
-		r.splayed[p.ID] = at
+	return !now.Before(splayStart(p.ID, slot, now, p.SplayMinutes))
+}
+
+// splayStart returns the deterministic start time for a project's drift
+// check in the splay window containing now, anchored at multiples of
+// minutes after slot.
+func splayStart(projectID int64, slot, now time.Time, minutes int) time.Time {
+	if minutes <= 0 {
+		return slot
 	}
-	if now.Before(at) {
-		return false
+	window := time.Duration(minutes) * time.Minute
+	anchor := slot
+	if !now.Before(slot) {
+		anchor = slot.Add(time.Duration(now.Sub(slot)/window) * window)
 	}
-	delete(r.splayed, p.ID)
-	return true
+	return anchor.Add(splayDelay(projectID, anchor, minutes))
+}
+
+// splayDelay returns a deterministic delay in [0, minutes) for a project's
+// scheduled slot.
+func splayDelay(projectID int64, slot time.Time, minutes int) time.Duration {
+	if minutes <= 0 {
+		return 0
+	}
+	var buf [16]byte
+	binary.BigEndian.PutUint64(buf[:8], uint64(projectID))
+	binary.BigEndian.PutUint64(buf[8:], uint64(slot.UTC().Unix()))
+	h := fnv.New64a()
+	h.Write(buf[:])
+	return time.Duration(h.Sum64() % uint64(time.Duration(minutes)*time.Minute))
 }
 
 // ValidateWebhookURL accepts an http or https URL with a host.

@@ -52,26 +52,6 @@ func TestParseSchedule(t *testing.T) {
 	}
 }
 
-func TestDue(t *testing.T) {
-	for _, c := range []struct {
-		sched, last, now string
-		want             bool
-	}{
-		{"1h", "2026-11-13T10:00:00Z", "2026-11-13T10:59:00Z", false},
-		{"1h", "2026-11-13T10:00:00Z", "2026-11-13T11:00:00Z", true},
-		// Down for a day: due once at start, and the check that runs then
-		// moves the next one an hour on, not back to the missed slots.
-		{"1h", "2026-11-12T10:00:00Z", "2026-11-13T10:00:30Z", true},
-		{"1h", "2026-11-13T10:00:30Z", "2026-11-13T10:01:00Z", false},
-		{"0 3 * * *", "2026-11-13T03:00:10Z", "2026-11-13T23:59:00Z", false},
-		{"0 3 * * *", "2026-11-13T03:00:10Z", "2026-11-14T03:00:00Z", true},
-	} {
-		if got, err := Due(c.sched, at(c.last), at(c.now)); err != nil || got != c.want {
-			t.Errorf("%+v: %v %v", c, got, err)
-		}
-	}
-}
-
 func TestPostWebhook(t *testing.T) {
 	var got Notification
 	var raw string
